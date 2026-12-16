@@ -1,4 +1,4 @@
-name: Deploy Veridox to AWS ECS
+name: Deploy Veridox to AWS EC2
 
 on:
   repository_dispatch:
@@ -28,13 +28,16 @@ env:
 
 jobs:
   deploy:
+    name: Build and Deploy to EC2
     environment: ${{ github.event.client_payload.environment || github.event.inputs.environment || 'dev' }}
     runs-on: [self-hosted, linux, x64, terraform, docker]
 
     steps:
-      - name: Check out repository
+      # 1. Download application source code
+      - name: Checkout application repository
         uses: actions/checkout@v4
 
+      # 2. Configure AWS credentials
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -42,158 +45,164 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
 
-      - name: Load Dev deployment configuration from SSM
-        if: env.DEPLOY_ENVIRONMENT == 'dev'
+      # 3. Read EC2 deployment configuration from SSM
+      - name: Load deployment configuration from SSM
+        shell: bash
         run: |
           set -euo pipefail
 
-          parameter_path="/veridox/dev/deployment"
+          PARAMETER_PATH="/veridox/${DEPLOY_ENVIRONMENT}/deployment"
 
-          parameters="$(
-            aws ssm get-parameters-by-path \
-              --path "$parameter_path" \
-              --recursive \
-              --with-decryption \
-              --max-results 10 \
-              --query 'Parameters[].{Name:Name,Value:Value}' \
-              --output json
-          )"
+          ECR_REPOSITORY=$(aws ssm get-parameter \
+            --name "$PARAMETER_PATH/ecr-repository" \
+            --query 'Parameter.Value' \
+            --output text)
 
-          load_parameter() {
-            local environment_name="$1"
-            local parameter_name="$2"
-            local value
+          ASG_NAME=$(aws ssm get-parameter \
+            --name "$PARAMETER_PATH/autoscaling-group-name" \
+            --query 'Parameter.Value' \
+            --output text)
 
-            value="$(
-              jq -er \
-                --arg name "$parameter_path/$parameter_name" \
-                '.[] | select(.Name == $name) | .Value' \
-                <<< "$parameters"
-            )"
+          echo "ECR_REPOSITORY=$ECR_REPOSITORY" >> "$GITHUB_ENV"
+          echo "ASG_NAME=$ASG_NAME" >> "$GITHUB_ENV"
 
-            echo "::add-mask::$value"
-            echo "$environment_name=$value" >> "$GITHUB_ENV"
-          }
-
-          load_parameter "ECR_REPOSITORY" "ecr-repository"
-          load_parameter "ECS_CLUSTER" "ecs-cluster"
-          load_parameter "ECS_SERVICE" "ecs-service"
-          load_parameter "ECS_TASK_DEFINITION" "ecs-task-definition"
-          load_parameter "CONTAINER_NAME" "container-name"
-
-      - name: Load Prod deployment configuration from SSM
-        if: env.DEPLOY_ENVIRONMENT == 'prod'
-        run: |
-          set -euo pipefail
-
-          parameter_path="/veridox/prod/deployment"
-
-          parameters="$(
-            aws ssm get-parameters-by-path \
-              --path "$parameter_path" \
-              --recursive \
-              --with-decryption \
-              --max-results 10 \
-              --query 'Parameters[].{Name:Name,Value:Value}' \
-              --output json
-          )"
-
-          load_parameter() {
-            local environment_name="$1"
-            local parameter_name="$2"
-            local value
-
-            value="$(
-              jq -er \
-                --arg name "$parameter_path/$parameter_name" \
-                '.[] | select(.Name == $name) | .Value' \
-                <<< "$parameters"
-            )"
-
-            echo "::add-mask::$value"
-            echo "$environment_name=$value" >> "$GITHUB_ENV"
-          }
-
-          load_parameter "ECR_REPOSITORY" "ecr-repository"
-          load_parameter "ECS_CLUSTER" "ecs-cluster"
-          load_parameter "ECS_SERVICE" "ecs-service"
-          load_parameter "ECS_TASK_DEFINITION" "ecs-task-definition"
-          load_parameter "CONTAINER_NAME" "container-name"
-
-      - name: Log in to Amazon ECR
+      # 4. Login to Amazon ECR
+      - name: Login to Amazon ECR
         id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Build and push Docker image
-        id: build-image
+      # 5. Build and push backend image
+      - name: Build and push backend image
         env:
           ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-          IMAGE_TAG: ${{ github.sha }}
         run: |
-          IMAGE_URI="$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
-          ENVIRONMENT_URI="$ECR_REGISTRY/$ECR_REPOSITORY:$DEPLOY_ENVIRONMENT"
-          docker build --file Dockerfile.ecs --tag "$IMAGE_URI" .
-          docker tag "$IMAGE_URI" "$ENVIRONMENT_URI"
-          echo "image=$IMAGE_URI" >> "$GITHUB_OUTPUT"
-          echo "environment_image=$ENVIRONMENT_URI" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
 
-      - name: Push Docker image
+          BACKEND_IMAGE="$ECR_REGISTRY/$ECR_REPOSITORY:backend-$DEPLOY_ENVIRONMENT"
+          BACKEND_SHA_IMAGE="$ECR_REGISTRY/$ECR_REPOSITORY:backend-$GITHUB_SHA"
+
+          docker build \
+            --file Dockerfile \
+            --tag "$BACKEND_IMAGE" \
+            --tag "$BACKEND_SHA_IMAGE" \
+            .
+
+          docker push "$BACKEND_IMAGE"
+          docker push "$BACKEND_SHA_IMAGE"
+
+      # 6. Build and push frontend image
+      - name: Build and push frontend image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
         run: |
-          docker push "${{ steps.build-image.outputs.image }}"
-          docker push "${{ steps.build-image.outputs.environment_image }}"
+          set -euo pipefail
 
-      - name: Download current ECS task definition
+          FRONTEND_IMAGE="$ECR_REGISTRY/$ECR_REPOSITORY:frontend-$DEPLOY_ENVIRONMENT"
+          FRONTEND_SHA_IMAGE="$ECR_REGISTRY/$ECR_REPOSITORY:frontend-$GITHUB_SHA"
+
+          docker build \
+            --file client/Dockerfile \
+            --tag "$FRONTEND_IMAGE" \
+            --tag "$FRONTEND_SHA_IMAGE" \
+            ./client
+
+          docker push "$FRONTEND_IMAGE"
+          docker push "$FRONTEND_SHA_IMAGE"
+
+      # 7. Find all running EC2 instances in the Auto Scaling Group
+      - name: Discover EC2 instances
+        shell: bash
         run: |
-          aws ecs describe-task-definition \
-            --task-definition "$ECS_TASK_DEFINITION" \
-            --query taskDefinition \
-            --output json > task-definition.json
+          set -euo pipefail
 
-          jq 'del(
-            .taskDefinitionArn,
-            .revision,
-            .status,
-            .requiresAttributes,
-            .compatibilities,
-            .registeredAt,
-            .registeredBy,
-            .deregisteredAt
-          )' task-definition.json > task-definition.cleaned.json
-          mv task-definition.cleaned.json task-definition.json
+          INSTANCE_IDS=$(aws autoscaling describe-auto-scaling-groups \
+            --auto-scaling-group-names "$ASG_NAME" \
+            --query "AutoScalingGroups[0].Instances[?LifecycleState=='InService' && HealthStatus=='Healthy'].InstanceId" \
+            --output text)
 
-      - name: Render Dev task definition
-        id: render-dev-task-definition
-        if: env.DEPLOY_ENVIRONMENT == 'dev'
-        uses: aws-actions/amazon-ecs-render-task-definition@v1
-        with:
-          task-definition: task-definition.json
-          container-name: ${{ env.CONTAINER_NAME }}
-          image: ${{ steps.build-image.outputs.image }}
+          if [ -z "$INSTANCE_IDS" ] || [ "$INSTANCE_IDS" = "None" ]; then
+            echo "No healthy InService EC2 instances found."
+            exit 1
+          fi
 
-      - name: Render Prod task definition
-        id: render-prod-task-definition
-        if: env.DEPLOY_ENVIRONMENT == 'prod'
-        uses: aws-actions/amazon-ecs-render-task-definition@v1
-        with:
-          task-definition: task-definition.json
-          container-name: ${{ env.CONTAINER_NAME }}
-          image: ${{ steps.build-image.outputs.image }}
+          echo "EC2 instances selected for deployment:"
+          echo "$INSTANCE_IDS"
 
-      - name: Deploy Dev ECS task definition
-        if: env.DEPLOY_ENVIRONMENT == 'dev'
-        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
-        with:
-          task-definition: ${{ steps.render-dev-task-definition.outputs.task-definition }}
-          service: ${{ env.ECS_SERVICE }}
-          cluster: ${{ env.ECS_CLUSTER }}
-          wait-for-service-stability: true
+          {
+            echo "INSTANCE_IDS<<EOF"
+            echo "$INSTANCE_IDS"
+            echo "EOF"
+          } >> "$GITHUB_ENV"
 
+      # 8. Deploy containers on every selected EC2 instance using SSM
+      - name: Deploy Docker Compose on EC2 instances
+        shell: bash
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          set -euo pipefail
 
-      - name: Deploy Prod ECS task definition
-        if: env.DEPLOY_ENVIRONMENT == 'prod'
-        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
-        with:
-          task-definition: ${{ steps.render-prod-task-definition.outputs.task-definition }}
-          service: ${{ env.ECS_SERVICE }}
-          cluster: ${{ env.ECS_CLUSTER }}
-          wait-for-service-stability: true
+          mapfile -t INSTANCE_ARRAY < <(
+            echo "$INSTANCE_IDS" | tr '\t' '\n' | sed '/^$/d'
+          )
+
+          REMOTE_COMMAND=$(cat <<EOF
+          set -euo pipefail
+
+          cd /opt/veridox
+
+          aws ecr get-login-password --region "$AWS_REGION" |
+            docker login --username AWS --password-stdin "$ECR_REGISTRY"
+
+          export ECR_REGISTRY="$ECR_REGISTRY"
+          export ECR_REPOSITORY="$ECR_REPOSITORY"
+          export IMAGE_TAG="$DEPLOY_ENVIRONMENT"
+
+          docker compose -f docker-compose.ec2.yml pull
+
+          docker compose -f docker-compose.ec2.yml up -d --remove-orphans
+
+          docker compose -f docker-compose.ec2.yml ps
+          EOF
+          )
+
+          PARAMETERS=$(jq -n --arg command "$REMOTE_COMMAND" \
+            '{commands: [$command]}')
+
+          COMMAND_ID=$(aws ssm send-command \
+            --document-name "AWS-RunShellScript" \
+            --instance-ids "${INSTANCE_ARRAY[@]}" \
+            --comment "Deploy Veridox $DEPLOY_ENVIRONMENT using Docker Compose" \
+            --parameters "$PARAMETERS" \
+            --timeout-seconds 600 \
+            --query 'Command.CommandId' \
+            --output text)
+
+          echo "SSM Command ID: $COMMAND_ID"
+
+          # Wait for each instance deployment to finish
+          for INSTANCE_ID in "${INSTANCE_ARRAY[@]}"; do
+            echo "Waiting for deployment on $INSTANCE_ID"
+
+            aws ssm wait command-executed \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$INSTANCE_ID"
+
+            STATUS=$(aws ssm get-command-invocation \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$INSTANCE_ID" \
+              --query 'Status' \
+              --output text)
+
+            echo "$INSTANCE_ID deployment status: $STATUS"
+
+            if [ "$STATUS" != "Success" ]; then
+              aws ssm get-command-invocation \
+                --command-id "$COMMAND_ID" \
+                --instance-id "$INSTANCE_ID" \
+                --output json
+              exit 1
+            fi
+          done
+
+          echo "Veridox deployment completed successfully."
