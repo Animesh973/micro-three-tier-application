@@ -35,6 +35,7 @@ const MAX_UPLOAD_PAGES = 15;
 const Dashboard = () => {
     // --- STATE MANAGEMENT ---
     const [contracts, setContracts] = useState([]);
+    const [instanceId, setInstanceId] = useState('Checking...');
     const [uploading, setUploading] = useState(false);
     const [searchTerm, setSearchTerm] = useState('');
 
@@ -68,6 +69,32 @@ const Dashboard = () => {
         fetchUserProfile();
         fetchContracts();
         fetchQuota();
+    }, []);
+
+    // Poll through the ALB to show which EC2 answered the latest API request.
+    useEffect(() => {
+        let active = true;
+
+        const loadInstanceInfo = async () => {
+            try {
+                const response = await api.get('/instance-info');
+                if (active) {
+                    setInstanceId(response.data?.instanceId || 'Unknown');
+                }
+            } catch {
+                if (active) {
+                    setInstanceId('Unavailable');
+                }
+            }
+        };
+
+        loadInstanceInfo();
+        const intervalId = setInterval(loadInstanceInfo, 10000);
+
+        return () => {
+            active = false;
+            clearInterval(intervalId);
+        };
     }, []);
 
     // --- COUNTDOWN TIMER LOGIC ---
@@ -326,6 +353,9 @@ const Dashboard = () => {
                         </div>
 
                         <div className="d-flex align-items-center gap-2">
+                            <Badge bg="info" className="d-none d-lg-inline-block">
+                                EC2: {instanceId}
+                            </Badge>
                             <Button className="dashboard-nav-cta px-2 px-md-3 py-2 fw-bold rounded-pill d-flex align-items-center" onClick={() => navigate('/chat/general')}>
                                 <FaComments className="me-md-2" /> 
                                 <span className="d-none d-md-inline">AI Counsel</span>

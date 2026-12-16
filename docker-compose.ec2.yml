@@ -1,0 +1,47 @@
+services:
+  backend:
+    image: ${ECR_REGISTRY}/${ECR_REPOSITORY}:backend-${IMAGE_TAG}
+    container_name: veridox-backend
+    restart: unless-stopped
+    environment:
+      SERVER_PORT: "8081"
+      SERVER_FORWARD_HEADERS_STRATEGY: framework
+      MONGODB_URI: ${MONGODB_URI:?MONGODB_URI must be provided from SSM}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_BASE_URL: ${GROQ_BASE_URL:-https://api.groq.com/openai}
+      GROQ_ANALYSIS_MODEL: ${GROQ_ANALYSIS_MODEL:-openai/gpt-oss-20b}
+      GROQ_CHAT_MODEL: ${GROQ_CHAT_MODEL:-openai/gpt-oss-20b}
+      GROQ_TEMPERATURE: ${GROQ_TEMPERATURE:-0.4}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be provided from SSM}
+      JWT_EXPIRATION: ${JWT_EXPIRATION:-36000000}
+      APP_FRONTEND_URL: ${APP_FRONTEND_URL:?APP_FRONTEND_URL must be set}
+      BREVO_API_KEY: ${BREVO_API_KEY:-}
+      EMAIL_SENDER: ${EMAIL_SENDER:-no-reply@example.com}
+      EMAIL_SENDER_NAME: ${EMAIL_SENDER_NAME:-Veridox}
+      TESSDATA_PATH: /app/tessdata
+      PDF_STORAGE_PATH: /mnt/veridox/pdfs
+      EC2_INSTANCE_ID: ${EC2_INSTANCE_ID:-unknown}
+    volumes:
+      - /mnt/veridox/pdfs:/mnt/veridox/pdfs
+    expose:
+      - "8081"
+    networks:
+      - veridox
+
+  frontend:
+    image: ${ECR_REGISTRY}/${ECR_REPOSITORY}:frontend-${IMAGE_TAG}
+    container_name: veridox-frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "80:80"
+    networks:
+      - veridox
+
+networks:
+  veridox:
+    name: veridox
+    driver: bridge
