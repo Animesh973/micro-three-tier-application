@@ -2,10 +2,37 @@
 FROM maven:3.9.9-eclipse-temurin-21 AS build
 WORKDIR /app
 
+# Route Maven Central through Google's official mirror to avoid HTTP 429 rate limits in CI
+RUN printf '%s\n' \
+  '<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0"' \
+  '          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"' \
+  '          xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.0.0 https://maven.apache.org/xsd/settings-1.0.0.xsd">' \
+  '  <mirrors>' \
+  '    <mirror>' \
+  '      <id>gcs-maven-central-mirror</id>' \
+  '      <name>Google Maven Central Mirror</name>' \
+  '      <url>https://maven-central.storage-download.googleapis.com/maven2</url>' \
+  '      <mirrorOf>central</mirrorOf>' \
+  '    </mirror>' \
+  '  </mirrors>' \
+  '</settings>' > /tmp/maven-settings.xml
+
 COPY pom.xml .
 COPY src ./src
 
-RUN mvn -B -DskipTests package
+RUN set -eu; \
+    for attempt in 1 2 3; do \
+      if [ "$attempt" -eq 1 ]; then \
+        echo "Maven build attempt $attempt using Google Maven Central mirror..."; \
+        if mvn -B -ntp -s /tmp/maven-settings.xml -DskipTests package; then break; fi; \
+      else \
+        echo "Maven build attempt $attempt using default Maven Central..."; \
+        find /root/.m2 -name '*.lastUpdated' -delete 2>/dev/null || true; \
+        if mvn -B -ntp -U -Dmaven.wagon.http.retryHandler.count=3 -DskipTests package; then break; fi; \
+      fi; \
+      if [ "$attempt" -eq 3 ]; then exit 1; fi; \
+      sleep 15; \
+    done
 
 # Stage 2: Run the application
 FROM eclipse-temurin:21-jre
