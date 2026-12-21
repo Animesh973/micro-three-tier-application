@@ -70,19 +70,6 @@ public class AuthController {
             String result = authService.registerUser(user);
            return ResponseEntity.ok(Map.of("message", result));
     }
-    @PostMapping("/register/verify")
-    public ResponseEntity<?> verifyRegistration(@RequestBody Map<String, String> request) {
-        String email = request.get("email");
-        String otp = request.get("otp");
-        authService.verifyRegistration(email, otp);
-        return ResponseEntity.ok(Map.of("message", "Account Verified! Please Login."));
-    }
-    @PostMapping("/register/resend-otp")
-    public ResponseEntity<?> resendRegistrationOtp(@RequestBody Map<String, String> request) {
-        String email = request.get("email");
-        authService.resendRegistrationOtp(email);
-        return ResponseEntity.ok(Map.of("message", "Verification code resent successfully."));
-    }
     @PostMapping("/login")
     public ResponseEntity<?> loginUser(@RequestBody @Valid LoginRequest loginRequest) {
             // Validate input
@@ -165,22 +152,24 @@ public class AuthController {
     }
     @PostMapping("/oauth-complete")
     public ResponseEntity<?> completeOAuthRegistration(
-            @RequestBody com.veridox.dto.OAuth2CompleteRequest request,
-            HttpServletRequest httpServletRequest) {
+            @RequestBody com.veridox.dto.OAuth2CompleteRequest request) {
         // 1. Verify the temp token matches the email (Security Check)
         if (!jwtUtil.validateToken(request.getTempToken(), request.getEmail())) {
             return ResponseEntity.status(401).body(Map.of("error", "Invalid or expired registration session."));
         }
 
-        // 2. CHECK: If user already exists, just return the login token
-        // (This handles the case where a previous attempt created the user but failed to redirect)
-        if (authService.emailExists(request.getEmail())) { // You might need to add this method to AuthService or use UserRepository directly
+        // If a previous attempt already created the user, continue through the OTP flow.
+        if (authService.emailExists(request.getEmail())) {
             User existingUser = authService.getUserByEmail(request.getEmail());
-            String token = jwtUtil.generateToken(existingUser.getUsername());
-            ResponseCookie existingUserCookie = buildJwtCookie(httpServletRequest, token, 24 * 60 * 60);
-            return ResponseEntity.ok()
-                    .header(HttpHeaders.SET_COOKIE, existingUserCookie.toString())
-                    .body(Map.of("message", "Login Successful"));
+            if (authService.requestOAuthLogin(existingUser)) {
+                return ResponseEntity.accepted().body(Map.of(
+                        "message", "OTP sent to your email.",
+                        "status", "OTP_SENT",
+                        "username", existingUser.getUsername()));
+            }
+            return ResponseEntity.accepted().body(Map.of(
+                    "message", "Confirm the SNS subscription email sent to your address, then sign in again.",
+                    "status", "SUBSCRIPTION_CONFIRMATION_PENDING"));
         }
 
         // 3. Determine Password (User provided OR Dummy)
@@ -198,15 +187,9 @@ public class AuthController {
         // 5. Save User
         authService.registerOAuthUser(user);
 
-        // 6. Generate Real Login Token
-        String token = jwtUtil.generateToken(user.getUsername());
-
-        ResponseCookie newUserCookie = buildJwtCookie(httpServletRequest, token, 24 * 60 * 60);
-
-        // 8. Attach the cookie to the response
-        return ResponseEntity.ok()
-                .header(HttpHeaders.SET_COOKIE, newUserCookie.toString())
-                .body(Map.of("message", "Registration and Login Successful"));
+        return ResponseEntity.accepted().body(Map.of(
+                "message", "Confirm the SNS subscription email sent to your address, then sign in with Google to receive an OTP.",
+                "status", "SUBSCRIPTION_CONFIRMATION_PENDING"));
     }
     @PostMapping("/delete-account")
     public ResponseEntity<?> deleteMyAccount(@RequestBody Map<String, String> request, Principal principal) {

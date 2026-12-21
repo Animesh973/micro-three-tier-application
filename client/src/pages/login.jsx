@@ -12,7 +12,6 @@ import {
     FaArrowLeft,
     FaEye,
     FaEyeSlash,
-    FaRedo,
     FaGoogle
 } from 'react-icons/fa';
 
@@ -34,6 +33,7 @@ const Login = () => {
         const params = new URLSearchParams(window.location.search);
         const token = params.get('token');
         const error = params.get('error');
+        const oauthOtp = params.get('oauth_otp');
         if (token) {
             const finalizeOAuthLogin = async () => {
                 localStorage.setItem('lastActive', Date.now().toString());
@@ -47,6 +47,14 @@ const Login = () => {
                 navigate('/dashboard');
             };
             finalizeOAuthLogin();
+        } else if (oauthOtp === '1') {
+            setUsername(params.get('username') || '');
+            setStep(2);
+            setTimer(60);
+            setCanResend(false);
+            toast.success("OTP sent to your email!");
+        } else if (error === 'subscription_pending') {
+            toast.info("Confirm the SNS subscription email, then sign in again to receive your OTP.");
         } else if (error === 'user_exists') {
              toast.error("User already exists! Please login.");
          }

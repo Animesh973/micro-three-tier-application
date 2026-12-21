@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import api, { getBackendOrigin } from '../api/axiosConfig';
 import { useNavigate } from 'react-router-dom';
 import { toast } from 'react-toastify';
@@ -12,8 +12,7 @@ import {
     FaGoogle,
     FaEye,
     FaEyeSlash,
-    FaCheckCircle,
-    FaRedo
+    FaCheckCircle
 } from 'react-icons/fa';
 
 const Register = () => {
@@ -21,76 +20,25 @@ const Register = () => {
     const [username, setUsername] = useState('');
     const [email, setEmail] = useState('');
     const [password, setPassword] = useState('');
-    const [otp, setOtp] = useState('');
 
     // UI State
-    const [step, setStep] = useState(1); // 1 = Register Form, 2 = OTP Verification
+    const [step, setStep] = useState(1); // 1 = Register Form, 2 = SNS Subscription Confirmation
     const [showPassword, setShowPassword] = useState(false);
     const [loading, setLoading] = useState(false);
 
-    // Resend Timer State
-    const [resendCooldown, setResendCooldown] = useState(0);
-
     const navigate = useNavigate();
 
-    // Timer Logic for Resend Button
-    useEffect(() => {
-        let timer;
-        if (resendCooldown > 0) {
-            timer = setInterval(() => {
-                setResendCooldown((prev) => prev - 1);
-            }, 1000);
-        }
-        return () => clearInterval(timer);
-    }, [resendCooldown]);
-
-    // STEP 1: Register and Send OTP
+    // STEP 1: Register and request an SNS email subscription
     const handleRegister = async (e) => {
         e.preventDefault();
         setLoading(true);
         try {
             await api.post('/auth/register', { username, email, password });
-            toast.success("Verification Code sent to email!");
+            toast.success("Confirm the SNS subscription email, then sign in to receive your OTP.");
             setStep(2);
-            setResendCooldown(30);
         } catch (err) {
             const errorMessage = err.response?.data?.message || err.message;
             toast.error(errorMessage);
-        } finally {
-            setLoading(false);
-        }
-    };
-
-    // STEP 2: Verify OTP and Activate Account
-    const handleVerify = async (e) => {
-        e.preventDefault();
-        setLoading(true);
-        try {
-            await api.post('/auth/register/verify', { email, otp });
-            toast.success("Account Verified! Redirecting to login...");
-            setTimeout(() => navigate('/login'), 1500);
-        } catch (err) {
-            const errorMsg = err.response?.data?.message || "Invalid OTP. Please try again.";
-            toast.error(errorMsg);
-        } finally {
-            setLoading(false);
-        }
-    };
-
-    const handleResendOtp = async () => {
-        if (resendCooldown > 0) return;
-
-        setLoading(true);
-        try {
-            await api.post('/auth/register/resend-otp', { email });
-            toast.info("New code sent!");
-            setResendCooldown(60);
-        } catch (err) {
-            const errorMsg = err.response?.data?.message || "Could not resend code.";
-            toast.error(errorMsg);
-            if(errorMsg.toLowerCase().includes("expired")) {
-                setStep(1);
-            }
         } finally {
             setLoading(false);
         }
@@ -112,8 +60,8 @@ const Register = () => {
                 <Card className="border-0 glass-3d-deep shadow-2xl" style={{ borderRadius: '28px', background: 'rgba(255, 255, 255, 0.7)' }}>
                     <Card.Body className="p-4">
                         <div className="d-flex justify-content-between align-items-center mb-3">
-                            <Button variant="link" onClick={() => step === 2 ? setStep(1) : navigate('/')} className="nav-link-modern p-0 small d-flex align-items-center">
-                                <FaArrowLeft className="me-1" /> {step === 2 ? "Back" : "Home"}
+                            <Button variant="link" onClick={() => step === 2 ? navigate('/login') : navigate('/')} className="nav-link-modern p-0 small d-flex align-items-center">
+                                <FaArrowLeft className="me-1" /> {step === 2 ? "Sign In" : "Home"}
                             </Button>
                             <Badge bg="secondary" className="rounded-pill px-3 smallest opacity-75">IDENTITY v2</Badge>
                         </div>
@@ -123,9 +71,9 @@ const Register = () => {
                             <div className="p-2 rounded-circle glass-3d d-inline-block mb-2 text-primary animate-float-slow" style={{ background: 'white' }}>
                                 {step === 1 ? <FaUserPlus size={24} /> : <FaCheckCircle size={24} />}
                             </div>
-                            <h3 className="fw-bold text-dark mb-1">{step === 1 ? "Neural Identity" : "Verify Node"}</h3>
+                            <h3 className="fw-bold text-dark mb-1">{step === 1 ? "Neural Identity" : "Confirm Email"}</h3>
                             {step === 2 ? (
-                                <p className="text-muted smallest">Token sent to <span className="text-primary fw-bold">{email}</span></p>
+                                <p className="text-muted smallest">SNS subscription confirmation sent to <span className="text-primary fw-bold">{email}</span></p>
                             ) : (
                                 <p className="text-muted smallest">Establish secure legal presence</p>
                             )}
@@ -198,41 +146,17 @@ const Register = () => {
                             </Form>
                         )}
 
-                        {/* STEP 2: OTP VERIFICATION FORM */}
+                        {/* STEP 2: SNS subscription confirmation */}
                         {step === 2 && (
-                            <Form onSubmit={handleVerify}>
-                                <div className="glass-3d-inset p-2 text-center mb-3 border-0 text-success fw-bold smallest rounded-3" style={{ background: 'rgba(16, 185, 129, 0.1)' }}>
-                                    <FaCheckCircle className="me-1" /> Transmission successful.
+                            <div>
+                                <div className="glass-3d-inset p-3 text-center mb-3 border-0 text-success fw-bold smallest rounded-3" style={{ background: 'rgba(16, 185, 129, 0.1)' }}>
+                                    <FaCheckCircle className="me-1" />
+                                    Open the confirmation email from Amazon SNS and confirm the subscription. Once confirmed, sign in with your password to receive a login OTP.
                                 </div>
-                                <Form.Group className="mb-3">
-                                    <Form.Control
-                                        type="text"
-                                        placeholder="00000000"
-                                        className="form-control glass-3d-inset text-center fs-3 fw-bold border-0 rounded-3 py-2 bg-white"
-                                        maxLength="8"
-                                        value={otp}
-                                        onChange={(e) => setOtp(e.target.value)}
-                                        required
-                                        style={{ letterSpacing: '8px', color: 'var(--primary-color)' }}
-                                    />
-                                </Form.Group>
-
-                                <Button type="submit" className="w-100 nav-btn-modern py-2 mb-3 shadow-lg" style={{ background: 'var(--success-color)' }} disabled={loading}>
-                                    {loading ? <Spinner animation="border" size="sm" className="me-2" /> : "Verify & Initialize"}
+                                <Button className="w-100 nav-btn-modern py-2" onClick={() => navigate('/login')}>
+                                    Continue to Sign In
                                 </Button>
-
-                                <div className="text-center">
-                                    <span className="text-muted smallest">No signal? </span>
-                                    <Button
-                                        variant="link"
-                                        onClick={handleResendOtp}
-                                        disabled={resendCooldown > 0 || loading}
-                                        className="nav-link-modern smallest"
-                                    >
-                                        {resendCooldown > 0 ? `${resendCooldown}s` : "Resend"}
-                                    </Button>
-                                </div>
-                            </Form>
+                            </div>
                         )}
 
                         {/* Login Link */}

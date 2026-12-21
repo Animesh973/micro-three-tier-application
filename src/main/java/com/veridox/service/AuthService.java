@@ -21,11 +21,13 @@ import java.time.LocalDateTime;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Random;
+import java.security.SecureRandom;
 import java.util.concurrent.ConcurrentHashMap;
 
 @Service
 public class AuthService {
+
+    private static final SecureRandom OTP_RANDOM = new SecureRandom();
 
     @Autowired
     private UserRepository userRepository;
@@ -40,6 +42,9 @@ public class AuthService {
     private EmailService emailService;
 
     @Autowired
+    private SnsOtpService snsOtpService;
+
+    @Autowired
     private TokenBlacklistService tokenBlacklistService;
 
     @Autowired
@@ -51,10 +56,6 @@ public class AuthService {
     @Autowired
     private ChatMemoryRepository chatMemoryRepository;
 
-    // --- TEMPORARY STORAGE (RAM) ---
-    // Users stay here until they verify OTP. If server restarts, these are lost (which is fine).
-    private final Map<String, User> pendingRegistrations = new ConcurrentHashMap<>();
-
     public boolean emailExists(String email) {
         return userRepository.existsByEmailIgnoreCase(normalizeEmail(email));
     }
@@ -64,12 +65,11 @@ public class AuthService {
                 .orElseThrow(() -> new ResourceNotFound("User not found"));
     }
 
-    // STEP 1: Register (Save to RAM only)
+    // Create a persistent account and request a per-user SNS email subscription.
     public String registerUser(User user) {
         if (user.getUsername() != null) user.setUsername(user.getUsername().trim());
         if (user.getEmail() != null) user.setEmail(normalizeEmail(user.getEmail()));
         if (user.getPassword() != null) user.setPassword(passwordEncoder.encode(user.getPassword().trim()));
-        // 1. Check DB for existing users (Real MongoDB check)
         if (userRepository.existsByEmailIgnoreCase(user.getEmail())) {
             throw new AppException("Error: Email is already in use!");
         }
@@ -77,90 +77,21 @@ public class AuthService {
             throw new AppException("Error: Username is already taken!");
         }
 
-        // 2. Prepare User Object
-        user.setVerified(false); // Not verified yet
-
+        user.setVerified(false);
         if (user.getRole() == null || user.getRole().isEmpty()) {
             user.setRole("USER");
         }
 
-        // 3. Generate OTP
-        String otp = String.valueOf(new Random().nextInt(900000) + 100000);
-        user.setOtp(otp);
-        user.setOtpExpiryTime(LocalDateTime.now().plusMinutes(1));
-
-        // 4. Send Email FIRST
-        // If this fails (e.g. fake email), code crashes here and nothing is saved anywhere.
-        try {
-            emailService.sendOtpEmail(user.getEmail(), otp);
-        } catch (Exception e) {
-            throw new AppException("Error: Could not send email. Please check the address.");
+        User savedUser = userRepository.save(user);
+        String subscriptionArn = snsOtpService.ensureEmailSubscription(
+                savedUser.getEmail(), savedUser.getId(), savedUser.getSnsSubscriptionArn());
+        if (subscriptionArn != null) {
+            savedUser.setSnsSubscriptionArn(subscriptionArn);
+            savedUser.setVerified(true);
+            userRepository.save(savedUser);
+            return "Account created. You can now log in and receive an OTP.";
         }
-
-        // 5. Save to Temporary Map (RAM) - NOT Database
-        pendingRegistrations.put(user.getEmail(), user);
-
-        return "Verification code sent to email";
-    }
-
-    // STEP 2: Verify OTP (Move from RAM -> MongoDB)
-    public void verifyRegistration(String email, String otp) {
-        String normalizedEmail = normalizeEmail(email);
-        // 1. Look in RAM
-        User pendingUser = pendingRegistrations.get(normalizedEmail);
-        if (pendingUser == null) {
-            // If not in RAM, maybe they verified already?
-            if (userRepository.existsByEmailIgnoreCase(normalizedEmail)) {
-                throw new AppException("User already registered. Please Login.");
-            }
-            throw new ResourceNotFound("Session expired or invalid email. Please register again.");
-        }
-
-        // 2. Validate OTP
-        if (pendingUser.getOtpExpiryTime().isBefore(LocalDateTime.now())) {
-            pendingRegistrations.remove(normalizedEmail);
-            throw new AppException("OTP has expired. Please register again.");
-        }
-
-        if (!pendingUser.getOtp().equals(otp.trim())) {
-            throw new BadCredentialsException("Invalid OTP");
-        }
-
-        // 3. Success! Save to Real Database
-        pendingUser.setVerified(true);
-        pendingUser.setOtp(null);
-
-        userRepository.save(pendingUser); // <--- SAVED TO DB NOW
-
-        // 4. Remove from RAM
-        pendingRegistrations.remove(normalizedEmail);
-    }
-
-    // STEP 3: Resend OTP (Update RAM)
-    public void resendRegistrationOtp(String email) {
-        String normalizedEmail = normalizeEmail(email);
-        User pendingUser = pendingRegistrations.get(normalizedEmail);
-
-        if (pendingUser == null) {
-            if (userRepository.existsByEmailIgnoreCase(normalizedEmail)) {
-                throw new AppException("User already registered. Please Login.");
-            }
-            throw new ResourceNotFound("Session expired. Please register again.");
-        }
-
-        // Generate New OTP
-        String newOtp = String.valueOf(new Random().nextInt(900000) + 100000);
-        pendingUser.setOtp(newOtp);
-        pendingUser.setOtpExpiryTime(LocalDateTime.now().plusMinutes(1));
-
-        try {
-            emailService.sendOtpEmail(pendingUser.getEmail(), newOtp);
-        } catch (Exception e) {
-            throw new AppException("Failed to resend email.");
-        }
-
-        // Update RAM
-        pendingRegistrations.put(normalizedEmail, pendingUser);
+        return "Account created. Confirm the SNS subscription email sent to your address, then log in to receive an OTP.";
     }
     public void registerOAuthUser(User user) {
         if (user.getUsername() != null) user.setUsername(user.getUsername().trim());
@@ -173,13 +104,20 @@ public class AuthService {
             throw new AppException("Error: Username is already taken!");
         }
 
-        user.setVerified(true); // Auto-verify OAuth users
+        user.setVerified(false);
         user.setPassword(passwordEncoder.encode(user.getPassword())); // Encode password
         if (user.getRole() == null || user.getRole().isEmpty()) {
             user.setRole("USER");
         }
 
-        userRepository.save(user); // Save directly to DB, skipping OTP/RAM map
+        User savedUser = userRepository.save(user);
+        String subscriptionArn = snsOtpService.ensureEmailSubscription(
+                savedUser.getEmail(), savedUser.getId(), savedUser.getSnsSubscriptionArn());
+        if (subscriptionArn != null) {
+            savedUser.setSnsSubscriptionArn(subscriptionArn);
+            savedUser.setVerified(true);
+            userRepository.save(savedUser);
+        }
     }
 
     private String normalizeCredential(String value) {
@@ -244,30 +182,34 @@ public class AuthService {
         throw new BadCredentialsException("Invalid username or password");
     }
 
-    private void ensurePersistedUserVerified(User user) {
-        if (user.isVerified()) {
-            return;
-        }
-
-        // Compatibility path for legacy database records created before the verified
-        // flag was stored reliably. Current registrations are only persisted after OTP
-        // verification, so an existing DB user should be considered verified.
-        user.setVerified(true);
-        userRepository.save(user);
-    }
-
     public String loginUser(User loginRequest) {
         User user = findUserByLoginIdentifier(loginRequest.getUsername());
         verifyPasswordOrUpgradeLegacyHash(user, loginRequest.getPassword());
-        ensurePersistedUserVerified(user);
+        if (!sendLoginOtp(user)) {
+            throw new AppException("Confirm the SNS subscription email sent to your address, then log in again to receive an OTP.");
+        }
+        return "OTP sent to email";
+    }
 
-        String otp = String.valueOf(new Random().nextInt(900000) + 100000);
+    public boolean requestOAuthLogin(User user) {
+        return sendLoginOtp(user);
+    }
+
+    private boolean sendLoginOtp(User user) {
+        String subscriptionArn = snsOtpService.ensureEmailSubscription(
+                user.getEmail(), user.getId(), user.getSnsSubscriptionArn());
+        if (subscriptionArn == null) {
+            return false;
+        }
+
+        user.setSnsSubscriptionArn(subscriptionArn);
+        user.setVerified(true);
+        String otp = String.format(Locale.ROOT, "%06d", OTP_RANDOM.nextInt(1_000_000));
         user.setOtp(otp);
         user.setOtpExpiryTime(LocalDateTime.now().plusMinutes(1));
         userRepository.save(user);
-
-        emailService.sendOtpEmail(user.getEmail(), otp);
-        return "OTP sent to email";
+        snsOtpService.publishOtpEmail(user.getId(), otp);
+        return true;
     }
 
     public Map<String, String> verifyLoginOtp(String username, String otp) {
@@ -318,7 +260,7 @@ public class AuthService {
 
     public void initiatePasswordReset(String email) {
         User user = getUserByEmail(email);
-        String otp = String.valueOf(new Random().nextInt(900000) + 100000);
+        String otp = String.format(Locale.ROOT, "%06d", OTP_RANDOM.nextInt(900_000) + 100_000);
         user.setOtp(otp);
         user.setOtpExpiryTime(LocalDateTime.now().plusMinutes(1));
         userRepository.save(user);
@@ -360,6 +302,8 @@ public class AuthService {
             throw new RuntimeException("Incorrect password.");
         }
 
+        snsOtpService.unsubscribeEmail(user.getEmail(), user.getSnsSubscriptionArn());
+
         // 1) Delete all uploaded contracts owned by this user
         contractRepository.deleteByOwnerUsername(username);
 
@@ -373,12 +317,7 @@ public class AuthService {
         // 3) Drop in-memory rate-limit bucket for this user
         rateLimitingService.clearUserRateLimit(username);
 
-        // 4) Remove any pending registration cache entries tied to this user/email
-        pendingRegistrations.remove(normalizeEmail(user.getEmail()));
-        pendingRegistrations.entrySet().removeIf(entry ->
-                entry.getValue() != null && username.equalsIgnoreCase(entry.getValue().getUsername()));
-
-        // 5) Finally delete user account
+        // 4) Finally delete user account
         userRepository.delete(user);
     }
 }

@@ -51,11 +51,6 @@ public class EmailService {
             throw new RuntimeException("Failed to send email: " + e.getMessage());
         }
     }
-    public void sendOtpEmail(String toEmail, String otp) {
-        String subject = "Your Veridox OTP";
-        String body = "Your verification code is: " + otp + "\n\nThis code expires in 1 minute.";
-        sendEmail(toEmail, subject, body);
-    }
     public void sendResetPasswordEmail(String toEmail, String otp) {
         String subject = ("Reset Your Password - Veridox");
         String body =  "You requested a password reset." +

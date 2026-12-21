@@ -16,6 +16,7 @@ public class User {
 
     private String otp;
     private LocalDateTime otpExpiryTime;
+    private String snsSubscriptionArn;
     private boolean isVerified = false;
 
     public User() {}
@@ -85,6 +86,14 @@ public class User {
 
     public void setOtpExpiryTime(LocalDateTime otpExpiryTime) {
         this.otpExpiryTime = otpExpiryTime;
+    }
+
+    public String getSnsSubscriptionArn() {
+        return snsSubscriptionArn;
+    }
+
+    public void setSnsSubscriptionArn(String snsSubscriptionArn) {
+        this.snsSubscriptionArn = snsSubscriptionArn;
     }
 
     public boolean isVerified() {

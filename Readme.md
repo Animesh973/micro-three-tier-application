@@ -12,7 +12,7 @@ An AI-powered web application designed to help users upload, scan, and analyze l
 
 ## ✨ Key Features
 
-* **Secure Authentication:** Highly secure HttpOnly Cookie-based JWT authentication. Includes OTP email verification, Password Reset, and **Google OAuth2** login.
+* **Secure Authentication:** HttpOnly Cookie-based JWT authentication. Includes SNS-confirmed email subscriptions, per-login OTP verification, Password Reset, and **Google OAuth2** login.
 * **AI-Powered Analysis:** Upload PDF contracts to automatically extract text via Tesseract OCR and analyze risk levels, jurisdiction compliance, and contract clauses using AI.
 * **Smart Dashboard:** View all uploaded contracts, risk badges (Low/Medium/High), processing status, and historical data.
 * **Admin Console:** Dedicated admin capabilities to monitor system uploads, view file sizes and page counts, and manage user data.
@@ -77,11 +77,30 @@ docker compose exec frontend nslookup backend
 docker compose exec frontend wget -qO- http://backend:8081/actuator/health
 ```
 
-The Nginx frontend resolves the `backend` service through Docker DNS, so it can discover scaled or recreated backend containers. MongoDB remains a single container. The backend currently keeps pending OTP registrations, token blacklist entries, and rate-limit buckets in memory, so those features are not shared across replicas. Use this scaling setup for testing until that state is moved to shared storage.
+The Nginx frontend resolves the `backend` service through Docker DNS, so it can discover scaled or recreated backend containers. MongoDB remains a single container. User registrations and OTP state are stored in MongoDB; token blacklist entries and rate-limit buckets remain in memory and are not shared across backend replicas.
 
 The ECS deployment uses `Dockerfile.ecs`, which packages the frontend into the Spring Boot image for the existing single-service ALB setup. Local Compose still runs frontend, backend, and MongoDB as separate containers.
 
 On ECS, secrets are read from SSM Parameter Store and uploaded PDFs are stored on EFS.
+
+The Terraform platform deployment uses separate frontend and backend EC2 Auto Scaling Groups. The public ALB routes to frontend instances; frontend Nginx proxies API and OAuth requests through a private ALB to backend instances. Each ASG has its own target-group health check and CPU-based scaling policy. Backend instances mount an environment-specific EFS access point for uploaded PDFs and read MongoDB Atlas credentials from that environment's SSM Parameter Store path.
+
+The application GitHub Actions workflow is triggered by the platform workflow only after the selected infrastructure apply succeeds. It builds/pushes both service images, then refreshes the corresponding frontend and backend ASGs. Configure required reviewers on the `prod` GitHub Environment in both repositories to gate production infrastructure changes and application refreshes.
+
+The platform creates one persistent, environment-specific SNS OTP topic and passes its ARN to backend instances. Standard signup and new Google OAuth registration create a per-user email subscription; the user must confirm SNS's subscription email before login OTPs can be delivered. The application adds a filter policy keyed by the MongoDB user ID, so a topic publish is routed only to that user's confirmed email subscription. Native SNS email uses AWS's sender identity; it cannot send from a custom verified From address. Local Docker runs need `AWS_REGION`, `SNS_OTP_TOPIC_ARN`, and AWS SDK credentials with access to that topic. Password-reset emails still use Brevo and require `BREVO_API_KEY`.
+
+Use a separate Terraform workspace and matching variable file for each environment:
+
+```bash
+cd three-tier-platform
+terraform init
+terraform workspace new dev
+terraform plan -var-file=environments/dev.tfvars
+terraform workspace new prod
+terraform plan -var-file=environments/prod.tfvars
+```
+
+Select the corresponding workspace before applying. Desired capacity applies independently to both ASGs, so a desired capacity of two means two frontend and two backend instances per environment. After a successful platform apply, the application workflow publishes `frontend-<image_tag>` and `backend-<image_tag>` to that environment's ECR repository and refreshes both groups. New instances retry image pulls while the application images are being published.
 
 To stop the containers, run:
 
@@ -89,30 +108,12 @@ To stop the containers, run:
 docker compose down
 ```
 
-### 1. Environment Variables Setup
-Create an `application.properties` (or `application.yml`) file in `src/main/resources/` with the following configurations:
+### Local email configuration
+To use SNS OTP email delivery with Docker Compose, set the topic ARN and region in `.env`, and export AWS credentials in the shell before starting Compose. The backend container receives the AWS SDK credentials from the host environment. Do not commit credentials. In AWS, the backend EC2 role receives the required permissions automatically.
 
 ```properties
-# MongoDB Database
-spring.data.mongodb.uri=mongodb+srv://<username>:<password>@<cluster>.mongodb.net/<database>?retryWrites=true&w=majority
-
-# Email Settings (For OTP)
-spring.mail.host=smtp.gmail.com
-spring.mail.port=587
-spring.mail.username=your-email@gmail.com
-spring.mail.password=your-app-password
-spring.mail.properties.mail.smtp.auth=true
-spring.mail.properties.mail.smtp.starttls.enable=true
-
-# Google OAuth2
-spring.security.oauth2.client.registration.google.client-id=your-google-client-id
-spring.security.oauth2.client.registration.google.client-secret=your-google-client-secret
-
-# JWT Secret
-jwt.secret=your-256-bit-secure-secret-key-here
-
-# AI API Keys
-ai.api.key=your-ai-api-key
+AWS_REGION=ap-southeast-2
+SNS_OTP_TOPIC_ARN=arn:aws:sns:ap-southeast-2:<account-id>:veridox-dev-otp
 ```
 
 ### 2. Running Locally

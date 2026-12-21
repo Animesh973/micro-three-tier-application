@@ -1,43 +1,42 @@
-name: Deploy Veridox to AWS EC2
+name: Deploy Veridox to AWS
 
 on:
   repository_dispatch:
     types:
       - platform-ready
-  workflow_dispatch:
-    inputs:
-      environment:
-        description: Environment to deploy
-        required: true
-        type: choice
-        options:
-          - dev
-          - prod
-        default: dev
 
 permissions:
   contents: read
 
 concurrency:
-  group: veridox-${{ github.event.client_payload.environment || github.event.inputs.environment || 'dev' }}
+  group: veridox-${{ github.event.client_payload.environment || 'invalid' }}
   cancel-in-progress: false
 
 env:
   AWS_REGION: ap-southeast-2
-  DEPLOY_ENVIRONMENT: ${{ github.event.client_payload.environment || github.event.inputs.environment || 'dev' }}
+  DEPLOY_ENVIRONMENT: ${{ github.event.client_payload.environment }}
+  IMAGE_TAG: ${{ github.event.client_payload.image_tag }}
+  ECR_REPOSITORY_URL: ${{ github.event.client_payload.ecr_repository_url }}
+  FRONTEND_ASG_NAME: ${{ github.event.client_payload.frontend_asg_name }}
+  BACKEND_ASG_NAME: ${{ github.event.client_payload.backend_asg_name }}
 
 jobs:
-  deploy:
-    name: Build and Deploy to EC2
-    environment: ${{ github.event.client_payload.environment || github.event.inputs.environment || 'dev' }}
+  build:
+    name: Build and publish application images
+    if: github.event.client_payload.environment == 'dev' || github.event.client_payload.environment == 'prod'
     runs-on: [self-hosted, linux, x64, terraform, docker]
 
     steps:
-      # 1. Download application source code
       - name: Checkout application repository
         uses: actions/checkout@v4
 
-      # 2. Configure AWS credentials
+      - name: Validate platform deployment details
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$ECR_REPOSITORY_URL"
+          test -n "$IMAGE_TAG"
+
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -45,164 +44,120 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
 
-      # 3. Read EC2 deployment configuration from SSM
-      - name: Load deployment configuration from SSM
+      - name: Login to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push backend image
         shell: bash
         run: |
           set -euo pipefail
-
-          PARAMETER_PATH="/veridox/${DEPLOY_ENVIRONMENT}/deployment"
-
-          ECR_REPOSITORY=$(aws ssm get-parameter \
-            --name "$PARAMETER_PATH/ecr-repository" \
-            --query 'Parameter.Value' \
-            --output text)
-
-          ASG_NAME=$(aws ssm get-parameter \
-            --name "$PARAMETER_PATH/autoscaling-group-name" \
-            --query 'Parameter.Value' \
-            --output text)
-
-          echo "ECR_REPOSITORY=$ECR_REPOSITORY" >> "$GITHUB_ENV"
-          echo "ASG_NAME=$ASG_NAME" >> "$GITHUB_ENV"
-
-      # 4. Login to Amazon ECR
-      - name: Login to Amazon ECR
-        id: login-ecr
-        uses: aws-actions/amazon-ecr-login@v2
-
-      # 5. Build and push backend image
-      - name: Build and push backend image
-        env:
-          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-        run: |
-          set -euo pipefail
-
-          BACKEND_IMAGE="$ECR_REGISTRY/$ECR_REPOSITORY:backend-$DEPLOY_ENVIRONMENT"
-          BACKEND_SHA_IMAGE="$ECR_REGISTRY/$ECR_REPOSITORY:backend-$GITHUB_SHA"
 
           docker build \
             --file Dockerfile \
-            --tag "$BACKEND_IMAGE" \
-            --tag "$BACKEND_SHA_IMAGE" \
+            --tag "$ECR_REPOSITORY_URL:backend-$IMAGE_TAG" \
+            --tag "$ECR_REPOSITORY_URL:backend-$GITHUB_SHA" \
             .
 
-          docker push "$BACKEND_IMAGE"
-          docker push "$BACKEND_SHA_IMAGE"
+          docker push "$ECR_REPOSITORY_URL:backend-$IMAGE_TAG"
+          docker push "$ECR_REPOSITORY_URL:backend-$GITHUB_SHA"
 
-      # 6. Build and push frontend image
       - name: Build and push frontend image
-        env:
-          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        shell: bash
         run: |
           set -euo pipefail
-
-          FRONTEND_IMAGE="$ECR_REGISTRY/$ECR_REPOSITORY:frontend-$DEPLOY_ENVIRONMENT"
-          FRONTEND_SHA_IMAGE="$ECR_REGISTRY/$ECR_REPOSITORY:frontend-$GITHUB_SHA"
 
           docker build \
             --file client/Dockerfile \
-            --tag "$FRONTEND_IMAGE" \
-            --tag "$FRONTEND_SHA_IMAGE" \
+            --tag "$ECR_REPOSITORY_URL:frontend-$IMAGE_TAG" \
+            --tag "$ECR_REPOSITORY_URL:frontend-$GITHUB_SHA" \
             ./client
 
-          docker push "$FRONTEND_IMAGE"
-          docker push "$FRONTEND_SHA_IMAGE"
+          docker push "$ECR_REPOSITORY_URL:frontend-$IMAGE_TAG"
+          docker push "$ECR_REPOSITORY_URL:frontend-$GITHUB_SHA"
 
-      # 7. Find all running EC2 instances in the Auto Scaling Group
-      - name: Discover EC2 instances
+  deploy:
+    name: Refresh frontend and backend instances
+    needs: build
+    if: github.event.client_payload.environment == 'dev' || github.event.client_payload.environment == 'prod'
+    environment:
+      name: ${{ github.event.client_payload.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Validate Auto Scaling Group names
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$FRONTEND_ASG_NAME"
+          test -n "$BACKEND_ASG_NAME"
+
+      - name: Refresh each service group with the published images
         shell: bash
         run: |
           set -euo pipefail
 
-          INSTANCE_IDS=$(aws autoscaling describe-auto-scaling-groups \
-            --auto-scaling-group-names "$ASG_NAME" \
-            --query "AutoScalingGroups[0].Instances[?LifecycleState=='InService' && HealthStatus=='Healthy'].InstanceId" \
-            --output text)
+          wait_for_refresh() {
+            local group_name="$1"
+            local refresh_id="$2"
+            local deadline=$((SECONDS + 5400))
 
-          if [ -z "$INSTANCE_IDS" ] || [ "$INSTANCE_IDS" = "None" ]; then
-            echo "No healthy InService EC2 instances found."
-            exit 1
-          fi
+            while true; do
+              local status
+              status="$(aws autoscaling describe-instance-refreshes \
+                --auto-scaling-group-name "$group_name" \
+                --instance-refresh-ids "$refresh_id" \
+                --query 'InstanceRefreshes[0].Status' \
+                --output text)"
 
-          echo "EC2 instances selected for deployment:"
-          echo "$INSTANCE_IDS"
+              echo "$group_name refresh $refresh_id: $status"
 
-          {
-            echo "INSTANCE_IDS<<EOF"
-            echo "$INSTANCE_IDS"
-            echo "EOF"
-          } >> "$GITHUB_ENV"
+              case "$status" in
+                Successful)
+                  return 0
+                  ;;
+                Failed|Cancelled|RollbackSuccessful|RollbackFailed)
+                  aws autoscaling describe-instance-refreshes \
+                    --auto-scaling-group-name "$group_name" \
+                    --instance-refresh-ids "$refresh_id" \
+                    --output json
+                  return 1
+                  ;;
+              esac
 
-      # 8. Deploy containers on every selected EC2 instance using SSM
-      - name: Deploy Docker Compose on EC2 instances
-        shell: bash
-        env:
-          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-        run: |
-          set -euo pipefail
+              if (( SECONDS >= deadline )); then
+                echo "Timed out waiting for $group_name refresh $refresh_id."
+                return 1
+              fi
 
-          mapfile -t INSTANCE_ARRAY < <(
-            echo "$INSTANCE_IDS" | tr '\t' '\n' | sed '/^$/d'
-          )
+              sleep 30
+            done
+          }
 
-          REMOTE_COMMAND=$(cat <<EOF
-          set -euo pipefail
+          for group_name in "$FRONTEND_ASG_NAME" "$BACKEND_ASG_NAME"; do
+            active_refresh="$(aws autoscaling describe-instance-refreshes \
+              --auto-scaling-group-name "$group_name" \
+              --query "InstanceRefreshes[?Status=='Pending' || Status=='InProgress' || Status=='Baking' || Status=='Cancelling' || Status=='RollbackInProgress'] | [0].InstanceRefreshId" \
+              --output text)"
 
-          cd /opt/veridox
-
-          aws ecr get-login-password --region "$AWS_REGION" |
-            docker login --username AWS --password-stdin "$ECR_REGISTRY"
-
-          export ECR_REGISTRY="$ECR_REGISTRY"
-          export ECR_REPOSITORY="$ECR_REPOSITORY"
-          export IMAGE_TAG="$DEPLOY_ENVIRONMENT"
-
-          docker compose -f docker-compose.ec2.yml pull
-
-          docker compose -f docker-compose.ec2.yml up -d --remove-orphans
-
-          docker compose -f docker-compose.ec2.yml ps
-          EOF
-          )
-
-          PARAMETERS=$(jq -n --arg command "$REMOTE_COMMAND" \
-            '{commands: [$command]}')
-
-          COMMAND_ID=$(aws ssm send-command \
-            --document-name "AWS-RunShellScript" \
-            --instance-ids "${INSTANCE_ARRAY[@]}" \
-            --comment "Deploy Veridox $DEPLOY_ENVIRONMENT using Docker Compose" \
-            --parameters "$PARAMETERS" \
-            --timeout-seconds 600 \
-            --query 'Command.CommandId' \
-            --output text)
-
-          echo "SSM Command ID: $COMMAND_ID"
-
-          # Wait for each instance deployment to finish
-          for INSTANCE_ID in "${INSTANCE_ARRAY[@]}"; do
-            echo "Waiting for deployment on $INSTANCE_ID"
-
-            aws ssm wait command-executed \
-              --command-id "$COMMAND_ID" \
-              --instance-id "$INSTANCE_ID"
-
-            STATUS=$(aws ssm get-command-invocation \
-              --command-id "$COMMAND_ID" \
-              --instance-id "$INSTANCE_ID" \
-              --query 'Status' \
-              --output text)
-
-            echo "$INSTANCE_ID deployment status: $STATUS"
-
-            if [ "$STATUS" != "Success" ]; then
-              aws ssm get-command-invocation \
-                --command-id "$COMMAND_ID" \
-                --instance-id "$INSTANCE_ID" \
-                --output json
-              exit 1
+            if [ "$active_refresh" != "None" ]; then
+              echo "Waiting for existing refresh $active_refresh on $group_name."
+              wait_for_refresh "$group_name" "$active_refresh"
             fi
-          done
 
-          echo "Veridox deployment completed successfully."
+            refresh_id="$(aws autoscaling start-instance-refresh \
+              --auto-scaling-group-name "$group_name" \
+              --strategy Rolling \
+              --preferences '{"MinHealthyPercentage":100,"MaxHealthyPercentage":150,"InstanceWarmup":600,"SkipMatching":false}' \
+              --query 'InstanceRefreshId' \
+              --output text)"
+
+            wait_for_refresh "$group_name" "$refresh_id"
+          done

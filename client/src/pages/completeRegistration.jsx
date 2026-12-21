@@ -3,7 +3,6 @@ import { useSearchParams, useNavigate } from 'react-router-dom';
 import api from '../api/axiosConfig';
 import { toast } from 'react-toastify';
 import { Container, Card, Form, Button, InputGroup, Spinner } from 'react-bootstrap';
-import { cacheUser } from '../utils/authUserCache';
 import {
     FaUserCheck,
     FaUser,
@@ -58,22 +57,20 @@ const CompleteRegistration = () => {
         e.preventDefault();
         setLoading(true);
         try {
-            await api.post('/auth/oauth-complete', {
+            const response = await api.post('/auth/oauth-complete', {
                 email,
                 username,
                 password,
                 tempToken
             });
 
-            localStorage.setItem('lastActive', Date.now().toString());
-            try {
-                const profileRes = await api.get('/auth/profile');
-                cacheUser(profileRes.data);
-            } catch {
-                // PrivateRoute re-check
+            if (response.data.status === 'OTP_SENT') {
+                toast.success("OTP sent to your email.");
+                navigate(`/login?oauth_otp=1&username=${encodeURIComponent(response.data.username)}`);
+            } else {
+                toast.info(response.data.message);
+                navigate('/login?error=subscription_pending');
             }
-            toast.success("Identity Verified! Welcome.");
-            navigate('/dashboard');
         } catch (error) {
             const msg = error.response?.data?.message || "Verification failed.";
             toast.error(msg);

@@ -2,6 +2,7 @@ package com.veridox.config;
 
 import com.veridox.model.User;
 import com.veridox.repository.UserRepository;
+import com.veridox.service.AuthService;
 import com.veridox.util.JwtUtil;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.Cookie;
@@ -9,8 +10,6 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.http.HttpHeaders;
-import org.springframework.http.ResponseCookie;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.oauth2.core.user.OAuth2User;
 import org.springframework.security.web.authentication.SimpleUrlAuthenticationSuccessHandler;
@@ -25,10 +24,13 @@ import java.util.Optional;
 public class OAuth2LoginSuccessHandler extends SimpleUrlAuthenticationSuccessHandler {
 
     @Autowired
-    private JwtUtil jwtUtil;
+    private UserRepository userRepository;
 
     @Autowired
-    private UserRepository userRepository;
+    private AuthService authService;
+
+    @Autowired
+    private JwtUtil jwtUtil;
 
     // Read from application.properties: app.frontend.url=${APP_FRONTEND_URL:}
     // Empty by default → auto-detect from request. Set APP_FRONTEND_URL env var to override.
@@ -96,39 +98,6 @@ public class OAuth2LoginSuccessHandler extends SimpleUrlAuthenticationSuccessHan
         return url.toString();
     }
 
-    private boolean isSecureRequest(HttpServletRequest request) {
-        // 1. Check Forwarded Protocol (Standard for Load Balancers/Proxies)
-        String forwardedProto = request.getHeader("X-Forwarded-Proto");
-        if (forwardedProto != null && !forwardedProto.isBlank()) {
-            return "https".equalsIgnoreCase(forwardedProto);
-        }
-
-        // 2. Check current request status (Standard Spring/Servlet check)
-        if (request.isSecure()) {
-            return true;
-        }
-
-        // 3. Check Origin/Referer as fallback (Only if they are HTTPS)
-        String origin = request.getHeader("Origin");
-        if (origin != null && origin.startsWith("https://")) {
-            return true;
-        }
-
-        String referer = request.getHeader("Referer");
-        return referer != null && referer.startsWith("https://");
-    }
-
-    private ResponseCookie buildJwtCookie(HttpServletRequest request, String token) {
-        boolean secure = isSecureRequest(request);
-        return ResponseCookie.from("jwtToken", token)
-                .httpOnly(true)
-                .secure(secure)
-                .path("/")
-                .maxAge(24 * 60 * 60)
-                .sameSite(secure ? "None" : "Lax")
-                .build();
-    }
-
     @Override
     public void onAuthenticationSuccess(HttpServletRequest request, HttpServletResponse response, Authentication authentication) throws IOException, ServletException {
         OAuth2User oAuth2User = (OAuth2User) authentication.getPrincipal();
@@ -149,15 +118,14 @@ public class OAuth2LoginSuccessHandler extends SimpleUrlAuthenticationSuccessHan
 
         if (existingUser.isPresent()) {
             if ("register".equals(authIntent)) {
-                // Redirect to /login on the SAME domain
                 String targetUrl = getFrontendUrl(request) + "/login?error=user_exists";
                 getRedirectStrategy().sendRedirect(request, response, targetUrl);
+            } else if (authService.requestOAuthLogin(existingUser.get())) {
+                String targetUrl = getFrontendUrl(request) + "/login?oauth_otp=1&username="
+                        + URLEncoder.encode(existingUser.get().getUsername(), StandardCharsets.UTF_8);
+                getRedirectStrategy().sendRedirect(request, response, targetUrl);
             } else {
-                String jwt = jwtUtil.generateToken(existingUser.get().getUsername());
-                ResponseCookie jwtCookie = buildJwtCookie(request, jwt);
-                response.addHeader(HttpHeaders.SET_COOKIE, jwtCookie.toString());
-                // Redirect to /login on the SAME domain
-                String targetUrl = getFrontendUrl(request) + "/login?token=oauth2_success";
+                String targetUrl = getFrontendUrl(request) + "/login?error=subscription_pending";
                 getRedirectStrategy().sendRedirect(request, response, targetUrl);
             }
         } else {

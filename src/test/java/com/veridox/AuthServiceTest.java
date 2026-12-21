@@ -7,6 +7,7 @@ import com.veridox.repository.UserRepository;
 import com.veridox.service.AuthService;
 import com.veridox.service.EmailService;
 import com.veridox.service.RateLimitingService;
+import com.veridox.service.SnsOtpService;
 import com.veridox.util.JwtUtil;
 import org.springframework.ai.chat.memory.ChatMemoryRepository;
 import org.junit.jupiter.api.Test;
@@ -35,6 +36,9 @@ public class AuthServiceTest {
 
     @Mock
     private EmailService emailService;
+
+    @Mock
+    private SnsOtpService snsOtpService;
 
     @Mock
     private ContractRepository contractRepository;
@@ -125,6 +129,7 @@ public class AuthServiceTest {
         verify(chatMemoryRepository).deleteByConversationId("alice_333");
         verify(chatMemoryRepository, never()).deleteByConversationId("bob_222");
         verify(rateLimitingService).clearUserRateLimit("alice");
+        verify(snsOtpService).unsubscribeEmail("alice@example.com", null);
         verify(userRepository).delete(user);
     }
 
@@ -142,13 +147,41 @@ public class AuthServiceTest {
                 authService.deleteUserAccount("alice", "wrong-pass"));
 
         assertEquals("Incorrect password.", exception.getMessage());
-        verifyNoInteractions(contractRepository, rateLimitingService, chatMemoryRepository);
+        verifyNoInteractions(contractRepository, rateLimitingService, chatMemoryRepository, snsOtpService);
         verify(userRepository, never()).delete(any());
+    }
+
+    @Test
+    public void testRegisterUserPersistsAccountAndRequestsSnsConfirmation() {
+        User user = new User();
+        user.setUsername("alice");
+        user.setEmail(" Alice@Example.com ");
+        user.setPassword("plain-pass");
+
+        when(userRepository.existsByEmailIgnoreCase("alice@example.com")).thenReturn(false);
+        when(userRepository.existsByUsernameIgnoreCase("alice")).thenReturn(false);
+        when(passwordEncoder.encode("plain-pass")).thenReturn("encoded-pass");
+        when(userRepository.save(any(User.class))).thenAnswer(invocation -> {
+            User savedUser = invocation.getArgument(0);
+            savedUser.setId("user-id");
+            return savedUser;
+        });
+        when(snsOtpService.ensureEmailSubscription("alice@example.com", "user-id", null)).thenReturn(null);
+
+        String result = authService.registerUser(user);
+
+        assertTrue(result.contains("Confirm the SNS subscription email"));
+        assertFalse(user.isVerified());
+        assertNull(user.getOtp());
+        verify(userRepository).save(user);
+        verify(snsOtpService).ensureEmailSubscription("alice@example.com", "user-id", null);
+        verifyNoInteractions(emailService);
     }
 
     @Test
     public void testLoginUser_AllowsEmailIdentifier() {
         User user = new User();
+        user.setId("user-id");
         user.setUsername("alice");
         user.setEmail("alice@example.com");
         user.setPassword("$2a$10$encodedHash");
@@ -156,6 +189,8 @@ public class AuthServiceTest {
 
         when(userRepository.findByEmailIgnoreCase("alice@example.com")).thenReturn(Optional.of(user));
         when(passwordEncoder.matches("plain-pass", "$2a$10$encodedHash")).thenReturn(true);
+        when(snsOtpService.ensureEmailSubscription("alice@example.com", "user-id", null))
+                .thenReturn("arn:aws:sns:ap-southeast-2:123456789012:otp:subscription-id");
 
         String result = authService.loginUser(new User(null, "ALICE@EXAMPLE.COM", null, "plain-pass", null, null, null, false));
 
@@ -163,12 +198,33 @@ public class AuthServiceTest {
         assertNotNull(user.getOtp());
         assertNotNull(user.getOtpExpiryTime());
         verify(userRepository).save(user);
-        verify(emailService).sendOtpEmail(eq("alice@example.com"), anyString());
+    }
+
+    @Test
+    public void testLoginUserRequiresConfirmedSnsSubscription() {
+        User user = new User();
+        user.setId("user-id");
+        user.setUsername("alice");
+        user.setEmail("alice@example.com");
+        user.setPassword("$2a$10$encodedHash");
+        user.setVerified(false);
+
+        when(userRepository.findByUsernameIgnoreCase("alice")).thenReturn(Optional.of(user));
+        when(passwordEncoder.matches("plain-pass", "$2a$10$encodedHash")).thenReturn(true);
+        when(snsOtpService.ensureEmailSubscription("alice@example.com", "user-id", null)).thenReturn(null);
+
+        AppException exception = assertThrows(AppException.class, () ->
+                authService.loginUser(new User(null, "alice", null, "plain-pass", null, null, null, false)));
+
+        assertTrue(exception.getMessage().contains("Confirm the SNS subscription email"));
+        assertNull(user.getOtp());
+        verify(userRepository, never()).save(user);
     }
 
     @Test
     public void testLoginUser_LegacyPlaintextPassword_IsUpgraded() {
         User user = new User();
+        user.setId("user-id");
         user.setUsername("legacy");
         user.setEmail("legacy@example.com");
         user.setPassword("plain-pass");
@@ -177,18 +233,20 @@ public class AuthServiceTest {
         when(userRepository.findByUsernameIgnoreCase("legacy")).thenReturn(Optional.of(user));
         when(passwordEncoder.matches("plain-pass", "plain-pass")).thenReturn(false);
         when(passwordEncoder.encode("plain-pass")).thenReturn("$2a$10$newHash");
+        when(snsOtpService.ensureEmailSubscription("legacy@example.com", "user-id", null))
+                .thenReturn("arn:aws:sns:ap-southeast-2:123456789012:otp:subscription-id");
 
         String result = authService.loginUser(new User(null, "legacy", null, "plain-pass", null, null, null, false));
 
         assertEquals("OTP sent to email", result);
         assertEquals("$2a$10$newHash", user.getPassword());
         verify(userRepository, times(2)).save(user);
-        verify(emailService).sendOtpEmail(eq("legacy@example.com"), anyString());
     }
 
     @Test
     public void testLoginUser_LegacyPersistedUserWithoutVerifiedFlag_IsAutoVerified() {
         User user = new User();
+        user.setId("user-id");
         user.setUsername("olduser");
         user.setEmail("olduser@example.com");
         user.setPassword("$2a$10$encodedHash");
@@ -196,6 +254,8 @@ public class AuthServiceTest {
 
         when(userRepository.findByUsernameIgnoreCase("olduser")).thenReturn(Optional.of(user));
         when(passwordEncoder.matches("plain-pass", "$2a$10$encodedHash")).thenReturn(true);
+        when(snsOtpService.ensureEmailSubscription("olduser@example.com", "user-id", null))
+                .thenReturn("arn:aws:sns:ap-southeast-2:123456789012:otp:subscription-id");
 
         String result = authService.loginUser(new User(null, "olduser", null, "plain-pass", null, null, null, false));
 
@@ -203,13 +263,13 @@ public class AuthServiceTest {
         assertTrue(user.isVerified());
         assertNotNull(user.getOtp());
         assertNotNull(user.getOtpExpiryTime());
-        verify(userRepository, times(2)).save(user);
-        verify(emailService).sendOtpEmail(eq("olduser@example.com"), anyString());
+        verify(userRepository).save(user);
     }
 
     @Test
     public void testLoginUser_LegacyPasswordWithTrailingWhitespace_StillMatches() {
         User user = new User();
+        user.setId("user-id");
         user.setUsername("spaceuser");
         user.setEmail("spaceuser@example.com");
         user.setPassword("$2a$10$encodedHash");
@@ -218,12 +278,13 @@ public class AuthServiceTest {
         when(userRepository.findByUsernameIgnoreCase("spaceuser")).thenReturn(Optional.of(user));
         when(passwordEncoder.matches("plain-pass ", "$2a$10$encodedHash")).thenReturn(false);
         when(passwordEncoder.matches("plain-pass", "$2a$10$encodedHash")).thenReturn(true);
+        when(snsOtpService.ensureEmailSubscription("spaceuser@example.com", "user-id", null))
+                .thenReturn("arn:aws:sns:ap-southeast-2:123456789012:otp:subscription-id");
 
         String result = authService.loginUser(new User(null, "spaceuser", null, "plain-pass ", null, null, null, false));
 
         assertEquals("OTP sent to email", result);
         verify(userRepository).save(user);
-        verify(emailService).sendOtpEmail(eq("spaceuser@example.com"), anyString());
     }
 
     @Test

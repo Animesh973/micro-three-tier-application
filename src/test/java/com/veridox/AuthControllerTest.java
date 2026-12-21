@@ -142,26 +142,15 @@ public class AuthControllerTest {
                 .andExpect(jsonPath("$.status").value(400));
     }
     @Test
-    public void testCompleteOAuthRegistration_NewUser_ReturnsHttpOnlyCookie() throws Exception {
-        // 1. SETUP: Define the test data
+    public void testCompleteOAuthRegistration_NewUser_RequiresSnsConfirmation() throws Exception {
         String tempToken = "dummy-temp-token";
         String email = "newuser@example.com";
         String username = "newuser";
-        String expectedJwt = "secure-mocked-jwt-token";
 
-        // Tell JwtUtil to accept the temp token as valid
         Mockito.when(jwtUtil.validateToken(tempToken, email)).thenReturn(true);
-
-        // Tell AuthService this is a brand new user (doesn't exist yet)
         Mockito.when(authService.emailExists(email)).thenReturn(false);
-
-        // Mock the final login JWT generation
-        Mockito.when(jwtUtil.generateToken(username)).thenReturn(expectedJwt);
-
-        // Do nothing when saving the user to the database (since we don't want to actually touch MongoDB)
         Mockito.doNothing().when(authService).registerOAuthUser(any(User.class));
 
-        // Create the JSON payload that your React Complete Registration form would send
         String requestPayload = """
             {
                 "tempToken": "dummy-temp-token",
@@ -171,25 +160,49 @@ public class AuthControllerTest {
             }
         """;
 
-        // 2. EXECUTE & ASSERT
         mockMvc.perform(post("/api/auth/oauth-complete")
                         .header("X-Forwarded-Proto", "https")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(requestPayload))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.status").value("SUBSCRIPTION_CONFIRMATION_PENDING"))
+                .andExpect(jsonPath("$.message").value(
+                        "Confirm the SNS subscription email sent to your address, then sign in with Google to receive an OTP."))
+                .andExpect(header().doesNotExist("Set-Cookie"));
 
-                // Verify the HTTP Status is 200 OK
-                .andExpect(status().isOk())
-
-                // Verify the JSON response body
-                .andExpect(jsonPath("$.message").value("Registration and Login Successful"))
-
-                // THE MOST IMPORTANT PART: Verify the HttpOnly Cookie is attached exactly right!
-                .andExpect(cookie().exists("jwtToken"))
-                .andExpect(cookie().value("jwtToken", expectedJwt))
-                .andExpect(cookie().httpOnly("jwtToken", true))
-                .andExpect(cookie().secure("jwtToken", true)); // ** NOTE: Change to false if your controller is currently set to false for local testing!
-
-        // 3. VERIFY: Ensure the database save method was actually triggered
         Mockito.verify(authService, Mockito.times(1)).registerOAuthUser(any(User.class));
+    }
+
+    @Test
+    public void testCompleteOAuthRegistration_ExistingUser_SendsOtpAfterConfirmedSubscription() throws Exception {
+        String tempToken = "dummy-temp-token";
+        String email = "existing@example.com";
+        User user = new User();
+        user.setUsername("existing");
+        user.setEmail(email);
+
+        Mockito.when(jwtUtil.validateToken(tempToken, email)).thenReturn(true);
+        Mockito.when(authService.emailExists(email)).thenReturn(true);
+        Mockito.when(authService.getUserByEmail(email)).thenReturn(user);
+        Mockito.when(authService.requestOAuthLogin(user)).thenReturn(true);
+
+        String requestPayload = """
+            {
+                "tempToken": "dummy-temp-token",
+                "email": "existing@example.com",
+                "username": "existing",
+                "password": "securepassword123"
+            }
+        """;
+
+        mockMvc.perform(post("/api/auth/oauth-complete")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestPayload))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.status").value("OTP_SENT"))
+                .andExpect(jsonPath("$.username").value("existing"))
+                .andExpect(header().doesNotExist("Set-Cookie"));
+
+        Mockito.verify(authService).requestOAuthLogin(user);
     }
 }

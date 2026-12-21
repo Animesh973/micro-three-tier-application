@@ -33,6 +33,11 @@ services:
     environment:
       SERVER_PORT: 8081
       SERVER_FORWARD_HEADERS_STRATEGY: framework
+      AWS_REGION: ${AWS_REGION:-ap-southeast-2}
+      SNS_OTP_TOPIC_ARN: ${SNS_OTP_TOPIC_ARN:-}
+      AWS_ACCESS_KEY_ID:
+      AWS_SECRET_ACCESS_KEY:
+      AWS_SESSION_TOKEN:
       MONGODB_URI: ${MONGODB_URI:-mongodb://${MONGO_USERNAME:-veridox}:${MONGO_PASSWORD:-change-me}@mongodb:27017/${MONGO_DATABASE:-veridox}?authSource=admin}
       GROQ_API_KEY: ${GROQ_API_KEY:-change-me}
       GROQ_BASE_URL: ${GROQ_BASE_URL:-https://api.groq.com/openai}
@@ -61,6 +66,8 @@ services:
       context: ./client
       dockerfile: Dockerfile
     restart: unless-stopped
+    environment:
+      BACKEND_UPSTREAM: backend:8081
     depends_on:
       - backend
     ports:
