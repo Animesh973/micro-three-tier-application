@@ -1,6 +1,7 @@
 package com.veridox.config;
 
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
@@ -12,6 +13,7 @@ import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 
+import java.util.ArrayList;
 import java.util.List;
 import org.springframework.security.config.annotation.web.configuration.WebSecurityCustomizer;
 
@@ -24,6 +26,9 @@ public class SecurityConfiguration {
 
     @Autowired
     private OAuth2LoginSuccessHandler oAuth2LoginSuccessHandler;
+
+    @Value("${app.frontend.url:}")
+    private String frontendUrl;
 
     @Bean
     public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
@@ -55,16 +60,25 @@ public class SecurityConfiguration {
     @Bean
     public CorsConfigurationSource corsConfigurationSource() {
         CorsConfiguration configuration = new CorsConfiguration();
-        // Accept localhost/Vercel/Koyeb/DigitalOcean origins while keeping credentialed requests enabled.
-        configuration.setAllowedOriginPatterns(List.of(
+        // Accept localhost/Vercel/Koyeb/DigitalOcean/AWS ALB origins while keeping credentialed requests enabled.
+        List<String> allowedOriginPatterns = new ArrayList<>(List.of(
                 "http://localhost:*",
                 "http://127.0.0.1:*",
                 "https://contract-risk-analyzer-theta.vercel.app", // Legacy URL - can be removed after migration
                 "http://192.168.*.*:*",
                 "https://*.koyeb.app",
                 "https://*.ondigitalocean.app",
-                "https://68.183.83.161.nip.io"
+                "https://68.183.83.161.nip.io",
+                "http://veridox-*.elb.amazonaws.com",
+                "https://veridox-*.elb.amazonaws.com"
         ));
+        if (frontendUrl != null && !frontendUrl.isBlank()) {
+            String normalizedFrontendUrl = frontendUrl.trim().replaceAll("/+$", "");
+            if (!allowedOriginPatterns.contains(normalizedFrontendUrl)) {
+                allowedOriginPatterns.add(normalizedFrontendUrl);
+            }
+        }
+        configuration.setAllowedOriginPatterns(allowedOriginPatterns);
         configuration.setAllowedMethods(List.of("GET", "POST", "PUT", "DELETE", "OPTIONS"));
         configuration.setAllowedHeaders(List.of("*"));
         configuration.setExposedHeaders(List.of("Set-Cookie", "Authorization", "Content-Disposition"));
