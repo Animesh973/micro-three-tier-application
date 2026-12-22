@@ -24,7 +24,7 @@ jobs:
   build:
     name: Build and publish application images
     if: github.event.client_payload.environment == 'dev' || github.event.client_payload.environment == 'prod'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, terraform, docker]
 
     steps:
       - name: Checkout application repository
@@ -75,89 +75,89 @@ jobs:
           docker push "$ECR_REPOSITORY_URL:frontend-$IMAGE_TAG"
           docker push "$ECR_REPOSITORY_URL:frontend-$GITHUB_SHA"
 
-  deploy:
-    name: Refresh frontend and backend instances
-    needs: build
-    if: github.event.client_payload.environment == 'dev' || github.event.client_payload.environment == 'prod'
-    environment:
-      name: ${{ github.event.client_payload.environment }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
+  # deploy:
+  #   name: Refresh frontend and backend instances
+  #   needs: build
+  #   if: github.event.client_payload.environment == 'dev' || github.event.client_payload.environment == 'prod'
+  #   environment:
+  #     name: ${{ github.event.client_payload.environment }}
+  #   runs-on: [self-hosted, linux, x64, terraform, docker]
+  #   timeout-minutes: 120
 
-    steps:
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ${{ env.AWS_REGION }}
+  #   steps:
+  #     - name: Configure AWS credentials
+  #       uses: aws-actions/configure-aws-credentials@v4
+  #       with:
+  #         aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+  #         aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+  #         aws-region: ${{ env.AWS_REGION }}
 
-      - name: Validate Auto Scaling Group names
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -n "$FRONTEND_ASG_NAME"
-          test -n "$BACKEND_ASG_NAME"
+  #     - name: Validate Auto Scaling Group names
+  #       shell: bash
+  #       run: |
+  #         set -euo pipefail
+  #         test -n "$FRONTEND_ASG_NAME"
+  #         test -n "$BACKEND_ASG_NAME"
 
-      - name: Refresh each service group with the published images
-        shell: bash
-        run: |
-          set -euo pipefail
+  #     - name: Refresh each service group with the published images
+  #       shell: bash
+  #       run: |
+  #         set -euo pipefail
 
-          wait_for_refresh() {
-            local group_name="$1"
-            local refresh_id="$2"
-            local deadline=$((SECONDS + 5400))
+  #         wait_for_refresh() {
+  #           local group_name="$1"
+  #           local refresh_id="$2"
+  #           local deadline=$((SECONDS + 5400))
 
-            while true; do
-              local status
-              status="$(aws autoscaling describe-instance-refreshes \
-                --auto-scaling-group-name "$group_name" \
-                --instance-refresh-ids "$refresh_id" \
-                --query 'InstanceRefreshes[0].Status' \
-                --output text)"
+  #           while true; do
+  #             local status
+  #             status="$(aws autoscaling describe-instance-refreshes \
+  #               --auto-scaling-group-name "$group_name" \
+  #               --instance-refresh-ids "$refresh_id" \
+  #               --query 'InstanceRefreshes[0].Status' \
+  #               --output text)"
 
-              echo "$group_name refresh $refresh_id: $status"
+  #             echo "$group_name refresh $refresh_id: $status"
 
-              case "$status" in
-                Successful)
-                  return 0
-                  ;;
-                Failed|Cancelled|RollbackSuccessful|RollbackFailed)
-                  aws autoscaling describe-instance-refreshes \
-                    --auto-scaling-group-name "$group_name" \
-                    --instance-refresh-ids "$refresh_id" \
-                    --output json
-                  return 1
-                  ;;
-              esac
+  #             case "$status" in
+  #               Successful)
+  #                 return 0
+  #                 ;;
+  #               Failed|Cancelled|RollbackSuccessful|RollbackFailed)
+  #                 aws autoscaling describe-instance-refreshes \
+  #                   --auto-scaling-group-name "$group_name" \
+  #                   --instance-refresh-ids "$refresh_id" \
+  #                   --output json
+  #                 return 1
+  #                 ;;
+  #             esac
 
-              if (( SECONDS >= deadline )); then
-                echo "Timed out waiting for $group_name refresh $refresh_id."
-                return 1
-              fi
+  #             if (( SECONDS >= deadline )); then
+  #               echo "Timed out waiting for $group_name refresh $refresh_id."
+  #               return 1
+  #             fi
 
-              sleep 30
-            done
-          }
+  #             sleep 30
+  #           done
+  #         }
 
-          for group_name in "$FRONTEND_ASG_NAME" "$BACKEND_ASG_NAME"; do
-            active_refresh="$(aws autoscaling describe-instance-refreshes \
-              --auto-scaling-group-name "$group_name" \
-              --query "InstanceRefreshes[?Status=='Pending' || Status=='InProgress' || Status=='Baking' || Status=='Cancelling' || Status=='RollbackInProgress'] | [0].InstanceRefreshId" \
-              --output text)"
+  #         for group_name in "$FRONTEND_ASG_NAME" "$BACKEND_ASG_NAME"; do
+  #           active_refresh="$(aws autoscaling describe-instance-refreshes \
+  #             --auto-scaling-group-name "$group_name" \
+  #             --query "InstanceRefreshes[?Status=='Pending' || Status=='InProgress' || Status=='Baking' || Status=='Cancelling' || Status=='RollbackInProgress'] | [0].InstanceRefreshId" \
+  #             --output text)"
 
-            if [ "$active_refresh" != "None" ]; then
-              echo "Waiting for existing refresh $active_refresh on $group_name."
-              wait_for_refresh "$group_name" "$active_refresh"
-            fi
+  #           if [ "$active_refresh" != "None" ]; then
+  #             echo "Waiting for existing refresh $active_refresh on $group_name."
+  #             wait_for_refresh "$group_name" "$active_refresh"
+  #           fi
 
-            refresh_id="$(aws autoscaling start-instance-refresh \
-              --auto-scaling-group-name "$group_name" \
-              --strategy Rolling \
-              --preferences '{"MinHealthyPercentage":100,"MaxHealthyPercentage":150,"InstanceWarmup":600,"SkipMatching":false}' \
-              --query 'InstanceRefreshId' \
-              --output text)"
+  #           refresh_id="$(aws autoscaling start-instance-refresh \
+  #             --auto-scaling-group-name "$group_name" \
+  #             --strategy Rolling \
+  #             --preferences '{"MinHealthyPercentage":100,"MaxHealthyPercentage":150,"InstanceWarmup":600,"SkipMatching":false}' \
+  #             --query 'InstanceRefreshId' \
+  #             --output text)"
 
-            wait_for_refresh "$group_name" "$refresh_id"
-          done
+  #           wait_for_refresh "$group_name" "$refresh_id"
+  #         done
