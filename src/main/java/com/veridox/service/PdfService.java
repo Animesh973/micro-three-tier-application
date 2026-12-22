@@ -83,4 +83,9 @@ public class PdfService {
             return extractTextUsingOCR(document);
         }
     }
+    public int getPageCount(byte[] fileBytes) throws IOException {
+    try (PDDocument document = Loader.loadPDF(fileBytes)) {
+        return document.getNumberOfPages();
+    }
+}
 }

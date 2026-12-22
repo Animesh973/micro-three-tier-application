@@ -1,75 +1,207 @@
+
 package com.veridox.service;
 
 import com.veridox.model.User;
 import com.veridox.repository.UserRepository;
-import io.github.bucket4j.Bandwidth;
-import io.github.bucket4j.Bucket;
-import io.github.bucket4j.Refill;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.stereotype.Service;
-import io.github.bucket4j.EstimationProbe;
-import java.util.concurrent.TimeUnit;
 
-import java.time.Duration;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Service;
+
+import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
+import software.amazon.awssdk.services.dynamodb.model.*;
+
+import java.time.Instant;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
-import org.springframework.scheduling.annotation.Scheduled;
 
 @Service
 public class RateLimitingService {
 
-    @Autowired
-    private UserRepository userRepository;
+    private static final long USER_LIMIT = 1;
+    private static final long WINDOW_SECONDS = 3600;
 
-    // Cache buckets in memory (Map<Username, Bucket>)
-    private final Map<String, Bucket> cache = new ConcurrentHashMap<>();
+    private final DynamoDbClient dynamoDbClient;
+    private final UserRepository userRepository;
+    private final String tableName;
 
+    public RateLimitingService(
+            DynamoDbClient dynamoDbClient,
+            UserRepository userRepository,
+            @Value("${app.dynamodb.rate-limits-table}")
+            String tableName) {
+
+        this.dynamoDbClient = dynamoDbClient;
+        this.userRepository = userRepository;
+        this.tableName = tableName;
+    }
+
+    // Atomically allow one upload per user per hour.
     public boolean tryConsume(String username) {
-        Bucket bucket = cache.computeIfAbsent(username, this::createNewBucket);
-        return bucket.tryConsume(1);
+
+        User user = userRepository.findByUsername(username)
+                .orElse(null);
+
+        // Administrators are exempt from the normal user limit.
+        if (user != null &&
+                "ADMIN".equalsIgnoreCase(user.getRole())) {
+            return true;
+        }
+
+        long now = Instant.now().getEpochSecond();
+        long cutoff = now - WINDOW_SECONDS;
+
+        Map<String, AttributeValue> key = Map.of(
+                "username",
+                AttributeValue.builder().s(username).build()
+        );
+
+        Map<String, AttributeValue> values = Map.of(
+                ":now",
+                AttributeValue.builder().n(String.valueOf(now)).build(),
+                ":cutoff",
+                AttributeValue.builder().n(String.valueOf(cutoff)).build()
+        );
+
+        UpdateItemRequest request = UpdateItemRequest.builder()
+                .tableName(tableName)
+                .key(key)
+                .updateExpression("SET windowStart = :now")
+                .conditionExpression(
+                        "attribute_not_exists(windowStart) OR windowStart <= :cutoff"
+                )
+                .expressionAttributeValues(values)
+                .build();
+
+        try {
+            dynamoDbClient.updateItem(request);
+            return true;
+
+        } catch (ConditionalCheckFailedException ex) {
+            return false;
+        }
     }
+
+    // Returns the number of uploads currently available.
     public long getRemainingTokens(String username) {
-        Bucket bucket = cache.computeIfAbsent(username, this::createNewBucket);
-        return bucket.getAvailableTokens();
+
+        User user = userRepository.findByUsername(username)
+                .orElse(null);
+
+        if (user != null &&
+                "ADMIN".equalsIgnoreCase(user.getRole())) {
+            return 10000;
+        }
+
+        Map<String, AttributeValue> key = Map.of(
+                "username",
+                AttributeValue.builder().s(username).build()
+        );
+
+        GetItemResponse response = dynamoDbClient.getItem(
+                GetItemRequest.builder()
+                        .tableName(tableName)
+                        .key(key)
+                        .consistentRead(true)
+                        .build()
+        );
+
+        if (!response.hasItem() ||
+                !response.item().containsKey("windowStart")) {
+            return USER_LIMIT;
+        }
+
+        long windowStart = Long.parseLong(
+                response.item().get("windowStart").n()
+        );
+
+        long now = Instant.now().getEpochSecond();
+
+        if (now - windowStart >= WINDOW_SECONDS) {
+            return USER_LIMIT;
+        }
+
+        return 0;
     }
+
+    // Returns milliseconds until the next upload is available.
     public long getTimeUntilRefill(String username) {
-        Bucket bucket = cache.computeIfAbsent(username, this::createNewBucket);
-        // "Probe" the bucket: Can I consume 1 token?
-        // If yes, wait time is 0. If no, it tells us exactly how long to wait.
-        EstimationProbe probe = bucket.estimateAbilityToConsume(1);
-        long nanos = probe.getNanosToWaitForRefill();
-        return TimeUnit.NANOSECONDS.toMillis(nanos);
-    }
-    private Bucket createNewBucket(String username) {
-        User user = userRepository.findByUsername(username).orElse(null);
 
-        if (user != null && "ADMIN".equalsIgnoreCase(user.getRole())) {
-            // ADMIN: Virtually unlimited (e.g., 10,000 requests per minute)
-            return Bucket.builder()
-                    .addLimit(Bandwidth.classic(10000, Refill.greedy(10000, Duration.ofMinutes(1))))
-                    .build();
-        } else {
-            return Bucket.builder()
-                    .addLimit(Bandwidth.classic(1, Refill.intervally(1, Duration.ofHours(1))))
-                    .build();
+        User user = userRepository.findByUsername(username)
+                .orElse(null);
+
+        if (user != null &&
+                "ADMIN".equalsIgnoreCase(user.getRole())) {
+            return 0;
         }
-    }
-    @Scheduled(fixedRate = 86400000)
-    public void clearRateLimitCache() {
-        cache.clear();
-        System.out.println("Rate Limit Cache cleared to free up memory.");
+
+        Map<String, AttributeValue> key = Map.of(
+                "username",
+                AttributeValue.builder().s(username).build()
+        );
+
+        GetItemResponse response = dynamoDbClient.getItem(
+                GetItemRequest.builder()
+                        .tableName(tableName)
+                        .key(key)
+                        .consistentRead(true)
+                        .build()
+        );
+
+        if (!response.hasItem() ||
+                !response.item().containsKey("windowStart")) {
+            return 0;
+        }
+
+        long windowStart = Long.parseLong(
+                response.item().get("windowStart").n()
+        );
+
+        long now = Instant.now().getEpochSecond();
+        long elapsed = now - windowStart;
+
+        if (elapsed >= WINDOW_SECONDS) {
+            return 0;
+        }
+
+        return (WINDOW_SECONDS - elapsed) * 1000;
     }
 
+    // Remove a user's rate-limit record when deleting their account.
     public void clearUserRateLimit(String username) {
-        cache.remove(username);
+
+        Map<String, AttributeValue> key = Map.of(
+                "username",
+                AttributeValue.builder().s(username).build()
+        );
+
+        dynamoDbClient.deleteItem(
+                DeleteItemRequest.builder()
+                        .tableName(tableName)
+                        .key(key)
+                        .build()
+        );
     }
 
+    // Refund the upload allowance if processing fails.
     public void refundToken(String username) {
-        Bucket bucket = cache.get(username);
-        if (bucket != null) {
-            bucket.addTokens(1);
-            System.out.println("✅ Token refunded for user: " + username);
+
+        Map<String, AttributeValue> key = Map.of(
+                "username",
+                AttributeValue.builder().s(username).build()
+        );
+
+        try {
+            dynamoDbClient.deleteItem(
+                    DeleteItemRequest.builder()
+                            .tableName(tableName)
+                            .key(key)
+                            .conditionExpression(
+                                    "attribute_exists(windowStart)"
+                            )
+                            .build()
+            );
+
+        } catch (ConditionalCheckFailedException ignored) {
+            // No active rate-limit record to refund.
         }
     }
-
 }
