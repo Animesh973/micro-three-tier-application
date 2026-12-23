@@ -1,3 +1,30 @@
+name: Deploy Veridox to AWS
+
+on:
+  repository_dispatch:
+    types:
+      - platform-ready
+
+permissions:
+  contents: read
+
+concurrency:
+  group: veridox-${{ github.event.client_payload.environment || 'invalid' }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-southeast-2
+  DEPLOY_ENVIRONMENT: ${{ github.event.client_payload.environment }}
+  IMAGE_TAG: ${{ github.event.client_payload.image_tag }}
+  ECR_REPOSITORY_URL: ${{ github.event.client_payload.ecr_repository_url }}
+  FRONTEND_ASG_NAME: ${{ github.event.client_payload.frontend_asg_name }}
+  BACKEND_ASG_NAME: ${{ github.event.client_payload.backend_asg_name }}
+
+jobs:
+  build:
+    name: Build and publish application images
+    if: github.event.client_payload.environment == 'dev' || github.event.client_payload.environment == 'prod'
+    runs-on: [self-hosted, linux, x64, terraform, docker]
 
     steps:
       - name: Checkout application repository
