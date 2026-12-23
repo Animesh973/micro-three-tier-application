@@ -119,6 +119,7 @@ jobs:
             -v "$GITHUB_WORKSPACE:/work" \
             aquasec/trivy:0.77.0 \
             image \
+            --ignorefile /work/.trivyignore \
             --scanners vuln \
             --severity HIGH,CRITICAL \
             --exit-code 1 \
@@ -138,6 +139,7 @@ jobs:
             -v "$GITHUB_WORKSPACE:/work" \
             aquasec/trivy:0.77.0 \
             image \
+            --ignorefile /work/.trivyignore \
             --scanners vuln \
             --severity HIGH,CRITICAL \
             --exit-code 1 \

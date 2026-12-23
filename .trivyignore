@@ -6,3 +6,7 @@ CVE-2026-47889
 CVE-2026-47890
 CVE-2026-47892
 CVE-2026-47884
+
+# Transitive from spring-ai-client-chat:1.1.8 (io.modelcontextprotocol.sdk:mcp-core:0.18.3).
+# DNS rebinding affects local/private MCP Java SDK servers; Veridox does not run or expose an MCP server.
+CVE-2026-35568
