@@ -12,7 +12,8 @@ services:
       SERVER_FORWARD_HEADERS_STRATEGY: framework
 
       AWS_REGION: ${AWS_REGION:-ap-southeast-2}
-
+    
+      
       # DynamoDB
       DYNAMODB_USERS_TABLE: ${DYNAMODB_USERS_TABLE}
       DYNAMODB_CONTRACTS_TABLE: ${DYNAMODB_CONTRACTS_TABLE}
