@@ -4,6 +4,8 @@ package com.veridox.model;
 import software.amazon.awssdk.enhanced.dynamodb.mapper.annotations.DynamoDbBean;
 import software.amazon.awssdk.enhanced.dynamodb.mapper.annotations.DynamoDbIgnore;
 import software.amazon.awssdk.enhanced.dynamodb.mapper.annotations.DynamoDbPartitionKey;
+import software.amazon.awssdk.enhanced.dynamodb.mapper.annotations.DynamoDbSecondaryPartitionKey;
+import software.amazon.awssdk.enhanced.dynamodb.mapper.annotations.DynamoDbSecondarySortKey;
 
 @DynamoDbBean
 public class Contract {
@@ -41,6 +43,7 @@ public class Contract {
         this.id = id;
     }
 
+    @DynamoDbSecondaryPartitionKey(indexNames = "owner-upload-date-index")
     public String getOwnerUsername() {
         return ownerUsername;
     }
@@ -57,6 +60,7 @@ public class Contract {
         this.filename = filename;
     }
 
+    @DynamoDbSecondarySortKey(indexNames = "owner-upload-date-index")
     public String getUploadDate() {
         return uploadDate;
     }

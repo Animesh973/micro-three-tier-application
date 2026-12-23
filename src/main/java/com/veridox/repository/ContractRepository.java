@@ -122,7 +122,7 @@ private List<Contract> queryByOwner(String username) {
 
     List<Contract> contracts = new ArrayList<>();
 
-    for (Page<Contract> page : table.index("ownerUsername-index")
+    for (Page<Contract> page : table.index("owner-upload-date-index")
             .query(request ->
                     request.queryConditional(condition))) {
 

@@ -39,6 +39,7 @@ public class SecurityConfiguration {
                         // 1. Allow Static Resources (React build files)
                         .requestMatchers("/", "/index.html","/assets/**", "/static/**", "/*.js", "/*.css", "/*.ico", "/*.json", "/*.png", "/*.svg").permitAll()
                         // 2. Allow Public Backend Endpoints
+                        .requestMatchers("/actuator/health", "/actuator/info").permitAll()
                         .requestMatchers("/api/instance-info").permitAll()
                         .requestMatchers("/api/auth/**").permitAll()
                         .requestMatchers("/api/auth/register", "/api/auth/login", "/api/auth/**").permitAll()

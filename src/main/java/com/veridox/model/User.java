@@ -1,10 +1,11 @@
 
 package com.veridox.model;
 
-import software.amazon.awssdk.enhanced.dynamodb.mapper.annotations.DynamoDbBean;
-import software.amazon.awssdk.enhanced.dynamodb.mapper.annotations.DynamoDbPartitionKey;
-import software.amazon.awssdk.enhanced.dynamodb.mapper.annotations.DynamoDbIgnore;
 import software.amazon.awssdk.enhanced.dynamodb.mapper.annotations.DynamoDbAttribute;
+import software.amazon.awssdk.enhanced.dynamodb.mapper.annotations.DynamoDbBean;
+import software.amazon.awssdk.enhanced.dynamodb.mapper.annotations.DynamoDbIgnore;
+import software.amazon.awssdk.enhanced.dynamodb.mapper.annotations.DynamoDbPartitionKey;
+import software.amazon.awssdk.enhanced.dynamodb.mapper.annotations.DynamoDbSecondaryPartitionKey;
 
 import java.time.LocalDateTime;
 
@@ -68,6 +69,8 @@ public class User {
         this.usernameNormalized = normalize(username);
     }
 
+    @DynamoDbAttribute("usernameLower")
+    @DynamoDbSecondaryPartitionKey(indexNames = "username-index")
     public String getUsernameNormalized() {
         return usernameNormalized;
     }
@@ -85,6 +88,8 @@ public class User {
         this.emailNormalized = normalize(email);
     }
 
+    @DynamoDbAttribute("emailLower")
+    @DynamoDbSecondaryPartitionKey(indexNames = "email-index")
     public String getEmailNormalized() {
         return emailNormalized;
     }
