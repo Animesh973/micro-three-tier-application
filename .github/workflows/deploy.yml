@@ -57,7 +57,9 @@ jobs:
       # 1. Scan backend dependencies
       - name: Scan Backend Dependencies
         run: |
-          trivy fs ./backend \
+          trivy fs . \
+            --skip-dirs client \
+            --skip-dirs target \
             --scanners vuln \
             --severity HIGH,CRITICAL \
             --exit-code 1 \
@@ -67,7 +69,7 @@ jobs:
       # 2. Scan frontend dependencies
       - name: Scan Frontend Dependencies
         run: |
-          trivy fs ./client \
+           trivy fs ./client \
             --scanners vuln \
             --severity HIGH,CRITICAL \
             --exit-code 1 \
