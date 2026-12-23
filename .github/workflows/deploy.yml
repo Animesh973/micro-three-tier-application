@@ -19,6 +19,7 @@ env:
   ECR_REPOSITORY_URL: ${{ github.event.client_payload.ecr_repository_url }}
   FRONTEND_ASG_NAME: ${{ github.event.client_payload.frontend_asg_name }}
   BACKEND_ASG_NAME: ${{ github.event.client_payload.backend_asg_name }}
+  ARTIFACT_BUCKET: veridox-dev-pdf-storage-272037674678
 
 jobs:
   build:
@@ -204,3 +205,34 @@ jobs:
 
           docker push "$ECR_REPOSITORY_URL:frontend-$IMAGE_TAG"
           docker push "$ECR_REPOSITORY_URL:frontend-$GITHUB_SHA"
+      
+      - name: Build Backend Artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            -v "$HOME/.m2:/root/.m2" \
+            -w /workspace \
+            maven:3.9-eclipse-temurin-21 \
+            mvn -B -ntp clean package -DskipTests
+      
+      - name: Upload Artifact to S3
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ARTIFACT_FILE=$(find target -maxdepth 1 \
+            -type f -name '*.jar' ! -name '*.original' -print -quit)
+
+          if [ -z "$ARTIFACT_FILE" ]; then
+            echo "Artifact file not found!"
+            exit 1
+          fi
+
+          S3_PATH="s3://${ARTIFACT_BUCKET}/artifact/${DEPLOY_ENVIRONMENT}/backend/${IMAGE_TAG}/"
+
+          aws s3 cp "$ARTIFACT_FILE" "$S3_PATH"
+
+          echo "Artifact uploaded successfully!"

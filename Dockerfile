@@ -40,9 +40,24 @@ WORKDIR /app
 
 RUN apt-get update && apt-get upgrade -y --no-install-recommends && apt-get install -y --no-install-recommends \
     tesseract-ocr \
-    libtesseract-dev \
     curl \
-    && rm -rf /var/lib/apt/lists/*
+    && for lib in /usr/lib/*/libtesseract.so.[0-9]*; do \
+         [ -e "$lib" ] || continue; \
+         dir="$(dirname "$lib")"; \
+         [ -e "$dir/libtesseract.so" ] || ln -s "$(basename "$lib")" "$dir/libtesseract.so"; \
+         break; \
+       done \
+    && for lib in /usr/lib/*/libleptonica.so.[0-9]* /usr/lib/*/liblept.so.[0-9]*; do \
+         [ -e "$lib" ] || continue; \
+         dir="$(dirname "$lib")"; \
+         base="$(basename "$lib")"; \
+         [ -e "$dir/liblept.so" ] || ln -s "$base" "$dir/liblept.so"; \
+         [ -e "$dir/libleptonica.so" ] || ln -s "$base" "$dir/libleptonica.so"; \
+         break; \
+       done \
+    && ldconfig \
+    && rm -f /usr/bin/pebble \
+    && rm -rf /var/lib/apt/lists/* /var/lib/pebble
 
 COPY --from=build /app/target/Veridox-0.0.1-SNAPSHOT.jar app.jar
 COPY tessdata ./tessdata
