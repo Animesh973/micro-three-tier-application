@@ -38,7 +38,7 @@ RUN set -eu; \
 FROM eclipse-temurin:21-jre
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && apt-get upgrade -y --no-install-recommends && apt-get install -y --no-install-recommends \
     tesseract-ocr \
     libtesseract-dev \
     curl \
