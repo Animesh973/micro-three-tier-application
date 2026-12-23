@@ -1,51 +1,7 @@
-name: Deploy Veridox to AWS
-
-on:
-  repository_dispatch:
-    types:
-      - platform-ready
-
-permissions:
-  contents: read
-
-concurrency:
-  group: veridox-${{ github.event.client_payload.environment || 'invalid' }}
-  cancel-in-progress: false
-
-env:
-  AWS_REGION: ap-southeast-2
-  DEPLOY_ENVIRONMENT: ${{ github.event.client_payload.environment }}
-  IMAGE_TAG: ${{ github.event.client_payload.image_tag }}
-  ECR_REPOSITORY_URL: ${{ github.event.client_payload.ecr_repository_url }}
-  FRONTEND_ASG_NAME: ${{ github.event.client_payload.frontend_asg_name }}
-  BACKEND_ASG_NAME: ${{ github.event.client_payload.backend_asg_name }}
-
-jobs:
-  build:
-    name: Build and publish application images
-    if: github.event.client_payload.environment == 'dev' || github.event.client_payload.environment == 'prod'
-    runs-on: [self-hosted, linux, x64, terraform, docker]
 
     steps:
       - name: Checkout application repository
         uses: actions/checkout@v4
-     
-      - name: Install Trivy
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y wget apt-transport-https gnupg
-
-          wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key \
-            | sudo gpg --dearmor -o /usr/share/keyrings/trivy.gpg
-
-          echo "deb [signed-by=/usr/share/keyrings/trivy.gpg] https://aquasecurity.github.io/trivy-repo/deb generic main" \
-            | sudo tee /etc/apt/sources.list.d/trivy.list
-
-          sudo apt-get update
-          sudo apt-get install -y trivy
-
-          trivy --version
 
       - name: Validate platform deployment details
         shell: bash
@@ -54,30 +10,42 @@ jobs:
           test -n "$ECR_REPOSITORY_URL"
           test -n "$IMAGE_TAG"
 
-      # 1. Scan backend dependencies
-      - name: Scan Backend Dependencies
+      # Download Trivy as a Docker image
+      - name: Prepare Trivy Docker container
+        shell: bash
         run: |
-          trivy fs . \
-            --skip-dirs client \
+          set -euo pipefail
+
+          mkdir -p "$HOME/.cache/trivy"
+
+          timeout 300 docker pull aquasec/trivy:0.77.0
+
+          docker run --rm aquasec/trivy:0.77.0 --version
+
+      # Scan all supported dependency manifests in the repository
+      - name: Scan Application Dependencies
+        id: dependency_scan
+        continue-on-error: true
+        shell: bash
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -v "$HOME/.cache/trivy:/root/.cache/" \
+            -w /work \
+            aquasec/trivy:0.77.0 \
+            fs . \
+            --skip-dirs .git \
             --skip-dirs target \
+            --skip-dirs node_modules \
             --scanners vuln \
             --severity HIGH,CRITICAL \
             --exit-code 1 \
             --format json \
-            --output backend-dependency-report.json
+            --output /work/application-dependency-report.json
 
-      # 2. Scan frontend dependencies
-      - name: Scan Frontend Dependencies
-        run: |
-           trivy fs ./client \
-            --scanners vuln \
-            --severity HIGH,CRITICAL \
-            --exit-code 1 \
-            --format json \
-            --output frontend-dependency-report.json
-
-      # 3. Build backend image locally (do not push)
-      - name: Build Backend Image
+      # Build both images locally. Do not push yet.
+      - name: Build Backend and Frontend Images
+        id: build_images
         shell: bash
         run: |
           set -euo pipefail
@@ -88,52 +56,81 @@ jobs:
             --tag "$ECR_REPOSITORY_URL:backend-$GITHUB_SHA" \
             .
 
-      # 4. Build frontend image locally (do not push)
-      - name: Build Frontend Image
-        shell: bash
-        run: |
-          set -euo pipefail
-
           docker build \
             --file client/Dockerfile \
             --tag "$ECR_REPOSITORY_URL:frontend-$IMAGE_TAG" \
             --tag "$ECR_REPOSITORY_URL:frontend-$GITHUB_SHA" \
             ./client
 
-      # 5. Scan backend Docker image
+      # Scan backend Docker image
       - name: Scan Backend Docker Image
+        id: backend_image_scan
+        continue-on-error: true
+        shell: bash
         run: |
-          trivy image \
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$HOME/.cache/trivy:/root/.cache/" \
+            -v "$GITHUB_WORKSPACE:/work" \
+            aquasec/trivy:0.77.0 \
+            image \
+            --scanners vuln \
             --severity HIGH,CRITICAL \
             --exit-code 1 \
             --format json \
-            --output backend-image-report.json \
+            --output /work/backend-image-report.json \
             "$ECR_REPOSITORY_URL:backend-$IMAGE_TAG"
 
-      # 6. Scan frontend Docker image
+      # Scan frontend Docker image
       - name: Scan Frontend Docker Image
+        id: frontend_image_scan
+        continue-on-error: true
+        shell: bash
         run: |
-          trivy image \
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$HOME/.cache/trivy:/root/.cache/" \
+            -v "$GITHUB_WORKSPACE:/work" \
+            aquasec/trivy:0.77.0 \
+            image \
+            --scanners vuln \
             --severity HIGH,CRITICAL \
             --exit-code 1 \
             --format json \
-            --output frontend-image-report.json \
+            --output /work/frontend-image-report.json \
             "$ECR_REPOSITORY_URL:frontend-$IMAGE_TAG"
 
-      # 7. Upload reports even if a scan fails
+      # Upload reports even if a security scan fails
       - name: Upload Trivy Security Reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: veridox-trivy-security-reports
           path: |
-            backend-dependency-report.json
-            frontend-dependency-report.json
+            application-dependency-report.json
             backend-image-report.json
             frontend-image-report.json
           if-no-files-found: ignore
+          retention-days: 30
 
-      # 8. Configure AWS credentials only after scans pass
+      # Enforce security policy before publishing images
+      - name: Enforce Trivy Security Policy
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "${{ steps.dependency_scan.outcome }}" != "success" ||
+                "${{ steps.build_images.outcome }}" != "success" ||
+                "${{ steps.backend_image_scan.outcome }}" != "success" ||
+                "${{ steps.frontend_image_scan.outcome }}" != "success" ]]; then
+            echo "Security policy failed. Images will not be pushed to ECR."
+            exit 1
+          fi
+
+          echo "All Trivy scans passed."
+
+      # AWS authentication happens only after security checks pass
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -141,12 +138,11 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
 
-      # 9. Login to ECR
       - name: Login to Amazon ECR
         uses: aws-actions/amazon-ecr-login@v2
 
-      # 10. Push both images only after successful scans
-      - name: Push Backend and Frontend Images
+      # Push both images only after all scans pass
+      - name: Push Backend Image to ECR
         shell: bash
         run: |
           set -euo pipefail
@@ -154,92 +150,10 @@ jobs:
           docker push "$ECR_REPOSITORY_URL:backend-$IMAGE_TAG"
           docker push "$ECR_REPOSITORY_URL:backend-$GITHUB_SHA"
 
+      - name: Push Frontend Image to ECR
+        shell: bash
+        run: |
+          set -euo pipefail
+
           docker push "$ECR_REPOSITORY_URL:frontend-$IMAGE_TAG"
           docker push "$ECR_REPOSITORY_URL:frontend-$GITHUB_SHA"
-
-  # deploy:
-  #   name: Refresh frontend and backend instances
-  #   needs: build
-  #   if: github.event.client_payload.environment == 'dev' || github.event.client_payload.environment == 'prod'
-  #   environment:
-  #     name: ${{ github.event.client_payload.environment }}
-  #   runs-on: [self-hosted, linux, x64, terraform, docker]
-  #   timeout-minutes: 120
-
-  #   steps:
-  #     - name: Configure AWS credentials
-  #       uses: aws-actions/configure-aws-credentials@v4
-  #       with:
-  #         aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-  #         aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-  #         aws-region: ${{ env.AWS_REGION }}
-
-  #     - name: Validate Auto Scaling Group names
-  #       shell: bash
-  #       run: |
-  #         set -euo pipefail
-  #         test -n "$FRONTEND_ASG_NAME"
-  #         test -n "$BACKEND_ASG_NAME"
-
-  #     - name: Refresh each service group with the published images
-  #       shell: bash
-  #       run: |
-  #         set -euo pipefail
-
-  #         wait_for_refresh() {
-  #           local group_name="$1"
-  #           local refresh_id="$2"
-  #           local deadline=$((SECONDS + 5400))
-
-  #           while true; do
-  #             local status
-  #             status="$(aws autoscaling describe-instance-refreshes \
-  #               --auto-scaling-group-name "$group_name" \
-  #               --instance-refresh-ids "$refresh_id" \
-  #               --query 'InstanceRefreshes[0].Status' \
-  #               --output text)"
-
-  #             echo "$group_name refresh $refresh_id: $status"
-
-  #             case "$status" in
-  #               Successful)
-  #                 return 0
-  #                 ;;
-  #               Failed|Cancelled|RollbackSuccessful|RollbackFailed)
-  #                 aws autoscaling describe-instance-refreshes \
-  #                   --auto-scaling-group-name "$group_name" \
-  #                   --instance-refresh-ids "$refresh_id" \
-  #                   --output json
-  #                 return 1
-  #                 ;;
-  #             esac
-
-  #             if (( SECONDS >= deadline )); then
-  #               echo "Timed out waiting for $group_name refresh $refresh_id."
-  #               return 1
-  #             fi
-
-  #             sleep 30
-  #           done
-  #         }
-
-  #         for group_name in "$FRONTEND_ASG_NAME" "$BACKEND_ASG_NAME"; do
-  #           active_refresh="$(aws autoscaling describe-instance-refreshes \
-  #             --auto-scaling-group-name "$group_name" \
-  #             --query "InstanceRefreshes[?Status=='Pending' || Status=='InProgress' || Status=='Baking' || Status=='Cancelling' || Status=='RollbackInProgress'] | [0].InstanceRefreshId" \
-  #             --output text)"
-
-  #           if [ "$active_refresh" != "None" ]; then
-  #             echo "Waiting for existing refresh $active_refresh on $group_name."
-  #             wait_for_refresh "$group_name" "$active_refresh"
-  #           fi
-
-  #           refresh_id="$(aws autoscaling start-instance-refresh \
-  #             --auto-scaling-group-name "$group_name" \
-  #             --strategy Rolling \
-  #             --preferences '{"MinHealthyPercentage":100,"MaxHealthyPercentage":150,"InstanceWarmup":600,"SkipMatching":false}' \
-  #             --query 'InstanceRefreshId' \
-  #             --output text)"
-
-  #           wait_for_refresh "$group_name" "$refresh_id"
-  #         done
