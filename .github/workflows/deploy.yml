@@ -29,7 +29,8 @@ jobs:
     steps:
       - name: Checkout application repository
         uses: actions/checkout@v4
-
+      - name: Install Trivy
+        uses: aquasecurity/setup-trivy@v0.2.4
       - name: Validate platform deployment details
         shell: bash
         run: |
@@ -37,17 +38,28 @@ jobs:
           test -n "$ECR_REPOSITORY_URL"
           test -n "$IMAGE_TAG"
 
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ${{ env.AWS_REGION }}
+      # 1. Scan backend dependencies
+      - name: Scan Backend Dependencies
+        run: |
+          trivy fs ./backend \
+            --scanners vuln \
+            --severity HIGH,CRITICAL \
+            --exit-code 1 \
+            --format json \
+            --output backend-dependency-report.json
 
-      - name: Login to Amazon ECR
-        uses: aws-actions/amazon-ecr-login@v2
+      # 2. Scan frontend dependencies
+      - name: Scan Frontend Dependencies
+        run: |
+          trivy fs ./client \
+            --scanners vuln \
+            --severity HIGH,CRITICAL \
+            --exit-code 1 \
+            --format json \
+            --output frontend-dependency-report.json
 
-      - name: Build and push backend image
+      # 3. Build backend image locally (do not push)
+      - name: Build Backend Image
         shell: bash
         run: |
           set -euo pipefail
@@ -58,10 +70,8 @@ jobs:
             --tag "$ECR_REPOSITORY_URL:backend-$GITHUB_SHA" \
             .
 
-          docker push "$ECR_REPOSITORY_URL:backend-$IMAGE_TAG"
-          docker push "$ECR_REPOSITORY_URL:backend-$GITHUB_SHA"
-
-      - name: Build and push frontend image
+      # 4. Build frontend image locally (do not push)
+      - name: Build Frontend Image
         shell: bash
         run: |
           set -euo pipefail
@@ -71,6 +81,60 @@ jobs:
             --tag "$ECR_REPOSITORY_URL:frontend-$IMAGE_TAG" \
             --tag "$ECR_REPOSITORY_URL:frontend-$GITHUB_SHA" \
             ./client
+
+      # 5. Scan backend Docker image
+      - name: Scan Backend Docker Image
+        run: |
+          trivy image \
+            --severity HIGH,CRITICAL \
+            --exit-code 1 \
+            --format json \
+            --output backend-image-report.json \
+            "$ECR_REPOSITORY_URL:backend-$IMAGE_TAG"
+
+      # 6. Scan frontend Docker image
+      - name: Scan Frontend Docker Image
+        run: |
+          trivy image \
+            --severity HIGH,CRITICAL \
+            --exit-code 1 \
+            --format json \
+            --output frontend-image-report.json \
+            "$ECR_REPOSITORY_URL:frontend-$IMAGE_TAG"
+
+      # 7. Upload reports even if a scan fails
+      - name: Upload Trivy Security Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: veridox-trivy-security-reports
+          path: |
+            backend-dependency-report.json
+            frontend-dependency-report.json
+            backend-image-report.json
+            frontend-image-report.json
+          if-no-files-found: ignore
+
+      # 8. Configure AWS credentials only after scans pass
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # 9. Login to ECR
+      - name: Login to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # 10. Push both images only after successful scans
+      - name: Push Backend and Frontend Images
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          docker push "$ECR_REPOSITORY_URL:backend-$IMAGE_TAG"
+          docker push "$ECR_REPOSITORY_URL:backend-$GITHUB_SHA"
 
           docker push "$ECR_REPOSITORY_URL:frontend-$IMAGE_TAG"
           docker push "$ECR_REPOSITORY_URL:frontend-$GITHUB_SHA"
