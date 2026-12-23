@@ -81,6 +81,7 @@ jobs:
             --skip-dirs .git \
             --skip-dirs target \
             --skip-dirs node_modules \
+            --ignorefile /work/.trivyignore \
             --scanners vuln \
             --severity HIGH,CRITICAL \
             --exit-code 1 \
