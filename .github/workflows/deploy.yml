@@ -25,7 +25,7 @@ jobs:
   build:
     name: Build and publish application images
     if: github.event.client_payload.environment == 'dev' || github.event.client_payload.environment == 'prod'
-    runs-on: [self-hosted, linux, x64, terraform, docker]
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout application repository
