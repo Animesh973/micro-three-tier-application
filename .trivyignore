@@ -1,11 +1,18 @@
 # Spring Boot 3.5.x / Spring Framework 6.2.x CVEs with fixes only in Spring Boot 4.0 / Spring Framework 7.0.9.
-# Verified unused in Veridox (Spring MVC on Tomcat; no EndpointRequest/PathRequest, WebFlux, XsltView, or SSE view fragments).
+# Verified unused or mitigated in Veridox (Spring MVC on Tomcat; no EndpointRequest/PathRequest, WebFlux, XsltView, SSE/SseEmitter, or nested/list WebDataBinder binding; auto-grow disabled globally in GlobalExceptionHandler).
 # Revisit when upgrading to Spring Boot 4.x.
 CVE-2026-59414
 CVE-2026-47889
 CVE-2026-47890
 CVE-2026-47892
 CVE-2026-47884
+CVE-2026-59313
+CVE-2026-47893
+CVE-2026-59282
+
+# io.jsonwebtoken:jjwt-impl:0.11.5 — no patched release available (affected through 0.13.0).
+# Affects JWE decompression; Veridox only uses signed JWS (parseClaimsJws in JwtUtil.java), never encrypted JWEs.
+CVE-2026-142242
 
 # Transitive from spring-ai-client-chat:1.1.8 (io.modelcontextprotocol.sdk:mcp-core:0.18.3).
 # DNS rebinding affects local/private MCP Java SDK servers; Veridox does not run or expose an MCP server.
